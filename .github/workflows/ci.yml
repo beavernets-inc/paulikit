@@ -60,12 +60,8 @@ jobs:
   test:
     name: "py${{ matrix.python-version }} / ${{ matrix.os }}"
     needs: approve
-    # macos-15-intel: skip. On 2026-12-25 brew install tbb sat
-    # in_progress for more than an hour; the same cell finished in
-    # two minutes on 7 December. ci-result has no admin bypass.
     if: >-
       !cancelled() &&
-      matrix.os != 'macos-15-intel' &&
       (needs.approve.result == 'success' ||
        (github.event_name != 'pull_request' &&
         needs.approve.result == 'skipped'))
@@ -91,14 +87,11 @@ jobs:
             python-version: "3.12"
             native: enabled
             expect: BUILT
-          # macos-latest is Apple silicon; the Intel runner is the
-          # only place the x86_64 dispatch (AVX2, POPCNT) runs on
-          # macOS under Apple clang. Linux ARM64 runs the NEON path
-          # and the ARM64 probes natively, not under emulation.
-          - os: macos-15-intel
-            python-version: "3.12"
-            native: enabled
-            expect: BUILT
+          # macos-15-intel omitted: on 2026-12-25 brew install tbb
+          # sat in_progress for more than an hour (same cell was two
+          # minutes on 7 December). Re-add when the runner is usable.
+          # Apple silicon still covers macOS; x86_64 dispatch is
+          # still tested on Linux.
           - os: ubuntu-24.04-arm
             python-version: "3.12"
             native: enabled
