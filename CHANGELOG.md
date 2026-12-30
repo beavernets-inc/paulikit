@@ -33,6 +33,14 @@ versions; see the README's Status section.
   the caller waited forever. When the caller closes the generator or an
   error is raised in its thread, the workers stop instead of computing
   the remaining chunks first.
+- **Checkpoints: resuming after an interrupted write.** An interrupt
+  while a chunk was written could leave an unfinished or unlisted chunk
+  in the file. The resumed run was right, but it wrote the next chunks
+  behind it, so reading the file later gave repeated, missing or wrong
+  terms. Resuming now removes such a chunk first. A result whose
+  progress file is missing, or was written by the other of the
+  sequential and parallel paths, raises `ValueError` instead of being
+  appended to. All earlier versions had this problem.
 - **Threaded drain: two decompositions at once.** Starting a second
   threaded `parallel_decompose_arrays` before the first was finished
   replaced the operator of the first, whose remaining coefficients were
