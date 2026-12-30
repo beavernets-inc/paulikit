@@ -107,7 +107,7 @@ Two checks give first feedback as soon as a pull request is opened:
 
 The test matrix (`.github/workflows/ci.yml`) runs on every pull
 request: Python 3.10-3.13 on Linux x86_64, plus Python 3.12 on Linux
-ARM64, macOS (Apple silicon and Intel) and Windows. Linux and macOS
+ARM64, macOS (Intel) and Windows. Linux and macOS
 build with `-Dnative=enabled`, so the compiled kernels must build
 there; Windows builds with the native options disabled, so the
 pure-Python fallback stays tested. The last step of each job fails if
@@ -132,8 +132,9 @@ releases of unpinned dependencies.
 A second workflow, `.github/workflows/extended.yml`, covers platforms
 that are too slow or too fragile to gate every pull request: Fedora,
 Debian testing and Alpine (musl) containers, FreeBSD, big-endian
-s390x under QEMU emulation, Python 3.14, and the oldest NumPy and
-SciPy that `pyproject.toml` declares. It runs weekly and is **not
+s390x under QEMU emulation, Python 3.14, the oldest NumPy and
+SciPy that `pyproject.toml` declares, and macOS on Apple silicon. Run
+that workflow by hand on `main` before a release. It runs weekly and is **not
 required for merging**; the `ci-result` check does not include it.
 The s390x job is allowed to fail. Run it on demand from the Actions
 tab ("extended", "Run workflow") or with
