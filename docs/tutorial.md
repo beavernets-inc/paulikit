@@ -214,6 +214,8 @@ Related flags for the same large-$N$ / file-backed regime:
   frames (symplectic `x`, `z`, `coeff`) from the **main drain thread
   only**. Without this flag the CLI counts terms and discards chunk
   arrays. Alias: `--checkpoint-path` (same format; enables resume).
+  Resume with the same operator, `--chunk-size` and `--atol`: another
+  chunk size or tolerance is an error, another operator is not noticed.
   Read with `paulikit.algorithms.fwht.iter_checkpoint_chunks`.
 - `--progress` — opt-in chunk progress on **stderr** (`k/N`, percent,
   ETA) from a separate main-drain loop body (quiet path has no
