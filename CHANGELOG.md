@@ -16,6 +16,10 @@ versions; see the README's Status section.
   the caller waited forever. When the caller closes the generator or an
   error is raised in its thread, the workers stop instead of computing
   the remaining chunks first.
+- **Threaded drain: bounded memory with a slow caller.** At most
+  `16 * n_workers` finished chunks now wait for the caller, plus one per
+  worker. Before, a caller slower than the workers let the whole result
+  accumulate in memory.
 
 ## [0.2.0] - 2026-11-06
 

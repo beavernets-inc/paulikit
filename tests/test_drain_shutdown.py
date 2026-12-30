@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 Mohammadreza Khellat <mkhellat@beavernets.com>
 
-"""The parallel drain must stop promptly when the caller stops early
-or an error is raised, and must pass a worker's error to the caller.
+"""The parallel drain must bound finished chunks the caller has not taken,
+must stop promptly when the caller stops early or an error is raised,
+and must pass a worker's error to the caller.
 
 Chunk computations are counted by wrapping ``_parallel_worker_chunk``.
 That is visible to thread workers only, so the counting tests are
@@ -10,6 +11,7 @@ thread-only; process workers are covered by the behavioural one.
 """
 
 import threading
+import time
 
 import numpy as np
 import pytest
@@ -59,6 +61,43 @@ def _within(seconds, func):
     if "error" in box:
         raise box["error"]
     return box.get("value")
+
+
+def _settle(computed):
+    """Wait until workers stop producing, then return the count."""
+    last = -1
+    while last != len(computed):
+        last = len(computed)
+        time.sleep(0.2)
+    return last
+
+
+@pytest.mark.parametrize("n_workers", [2, 4, 5])
+def test_paused_caller_bounds_the_backlog(computed, n_workers):
+    gen = parallel_decompose_arrays(
+        _matrix(True), chunk_size=CHUNK, n_workers=n_workers,
+        executor="thread", assume_dense=True,
+    )
+    next(gen)
+    ahead = _settle(computed) - 1
+    rest = _within(20, lambda: sum(1 for _ in gen))
+    assert rest == N_CHUNKS - 1
+    # 16 * n_workers waiting, plus one chunk in each worker that had
+    # already passed the check.
+    assert ahead <= 17 * n_workers
+
+
+def test_large_chunks_lower_the_limit(computed, monkeypatch):
+    monkeypatch.setattr(fwht_module, "_MAX_WAITING_BYTES", 1)
+    gen = parallel_decompose_arrays(
+        _matrix(True), chunk_size=CHUNK, n_workers=4,
+        executor="thread", assume_dense=True,
+    )
+    next(gen)
+    ahead = _settle(computed) - 1
+    _within(20, gen.close)
+    # 2 * n_workers waiting, plus one chunk in each worker.
+    assert ahead <= 3 * 4
 
 
 def test_closing_early_stops_the_workers(computed):

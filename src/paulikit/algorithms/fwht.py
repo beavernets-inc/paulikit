@@ -2747,6 +2747,12 @@ def parallel_decompose(
                     }
 
 
+# Target for finished chunks waiting for a slow caller in the threaded
+# drain. Not reached at the recommended chunk_size of 2 up to n = 16
+# with 4 workers.
+_MAX_WAITING_BYTES = 256 * 2**20
+
+
 def parallel_decompose_arrays(
     operator: NDArray[np.complexfloating] | NDArray[np.floating] | None = None,
     chunk_size: int | None = None,
@@ -3376,16 +3382,78 @@ def parallel_decompose_arrays(
                     slices.append(_stream_deque(pending[_pos:_pos + _size]))
                     _pos += _size
 
-                # Thread-safe, unbounded, no lock-tuning needed -
-                # results stream back one chunk at a time as each
+                # Results stream back one chunk at a time as each
                 # worker finishes it, with a sentinel per finished
                 # slice so this consumer loop knows when all
                 # n_slices workers are done without polling.
+                #
+                # The queue itself is unbounded; workers bound it by
+                # checking its length before taking a chunk, to
+                # max_waiting (plus at most one chunk per worker
+                # already past the check).
+                # Without this, a caller slower than the workers
+                # (summing, writing to disk) accumulates finished
+                # chunks until the whole result is resident. Checking
+                # before taking a chunk also leaves not-yet-started
+                # chunks in the deques, where they stay stealable.
+                #
+                # The check is one qsize() call; the lock is touched
+                # only when the limit is really reached. A semaphore
+                # taken once per chunk was measured first and
+                # rejected: about 4% slower at N=150, n_workers=4.
+                #
+                # A plain bounded queue would not do: workers blocked
+                # in put() deadlock the pool's shutdown as soon as the
+                # consumer leaves early (error, or generator close).
+                #
+                # No wakeup is lost: a worker registers in `waiting`
+                # and THEN re-reads the length, while the consumer
+                # shortens the queue and THEN reads `waiting`, so at
+                # least one of the two sees the other.
                 results_q: _stream_queue.SimpleQueue = _stream_queue.SimpleQueue()
                 _SLICE_DONE = object()
+
+                # Why 16 per worker and not the process path's 2: a
+                # low limit makes workers sleep and wake too often
+                # when the caller is the slower side. Extra cycles
+                # against no limit at N=150, n_workers=4, summing
+                # caller: 8 waiting +2.4%, 16 +1.7%, 32 +1.0%,
+                # 64 -0.1%, 128 -0.5%.
+                #
+                # Large chunks get a lower limit, down to the process
+                # path's 2 per worker, so that the waiting results stay
+                # near _MAX_WAITING_BYTES. The size is the worst case,
+                # every coefficient of a chunk kept.
+                chunk_bytes = chunk_size * dim * (16 + 2 * 8)
+                max_waiting = min(
+                    16 * n_workers,
+                    max(2 * n_workers, _MAX_WAITING_BYTES // chunk_bytes),
+                )
+                resume_below = max_waiting // 2
+                room = threading.Condition()
+                waiting = 0
                 # Set when the caller leaves the loop below early or a
                 # worker fails. Workers read it before each chunk.
                 stopping = False
+
+                def _wait_for_room() -> None:
+                    nonlocal waiting
+                    with room:
+                        waiting += 1
+                        try:
+                            while (
+                                not stopping
+                                and results_q.qsize() >= resume_below
+                            ):
+                                room.wait()
+                        finally:
+                            waiting -= 1
+
+                def _stop_workers() -> None:
+                    nonlocal stopping
+                    with room:
+                        stopping = True
+                        room.notify_all()
 
                 def _steal(my_index: int):
                     """Take one item from whichever OTHER worker's
@@ -3429,13 +3497,16 @@ def parallel_decompose_arrays(
                     return None
 
                 def _run_slice(slice_index: int, my_slice) -> None:
-                    nonlocal stopping
                     try:
                         if pin_cpus:
                             _pin_current_process_to_cpu(
                                 pin_cpus[slice_index % len(pin_cpus)]
                             )
-                        while not stopping:
+                        while True:
+                            if results_q.qsize() >= max_waiting:
+                                _wait_for_room()
+                            if stopping:
+                                break
                             try:
                                 item = my_slice.popleft()
                             except IndexError:
@@ -3447,7 +3518,7 @@ def parallel_decompose_arrays(
                         # Reported by future.result() below. Stop the
                         # other workers instead of finishing a run
                         # whose result is already incomplete.
-                        stopping = True
+                        _stop_workers()
                         raise
                     finally:
                         # Always sent: without it a failed worker
@@ -3466,6 +3537,9 @@ def parallel_decompose_arrays(
                         if item is _SLICE_DONE:
                             done_slices += 1
                             continue
+                        if waiting and results_q.qsize() < resume_below:
+                            with room:
+                                room.notify_all()
                         chunk_index, chunk_x_out, z_idx, chunk_coeff_out = item
 
                         chunk_sink.write_parallel_chunk(
@@ -3483,7 +3557,7 @@ def parallel_decompose_arrays(
                 finally:
                     # Normal end, error, or generator close: let every
                     # worker leave before the pool joins them.
-                    stopping = True
+                    _stop_workers()
 
                 # Propagate any exception raised inside a worker's
                 # slice (e.g. a genuine non-Hermitian input the
