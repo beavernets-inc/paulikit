@@ -9,6 +9,8 @@ versions; see the README's Status section.
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-30
+
 ### Added
 
 - **CLI: `--non-hermitian`** for `decompose --operator-file` accepts a
@@ -287,7 +289,8 @@ uploaded artifacts.
 - CPU pinning and topology detection are Linux-only, with a documented
   fallback elsewhere; the non-Linux paths are not exercised in CI.
 
-[Unreleased]: https://codeberg.org/beavernets/paulikit/compare/v0.2.0...HEAD
+[Unreleased]: https://codeberg.org/beavernets/paulikit/compare/v0.2.1...HEAD
+[0.2.1]: https://codeberg.org/beavernets/paulikit/releases/tag/v0.2.1
 [0.2.0]: https://codeberg.org/beavernets/paulikit/releases/tag/v0.2.0
 [0.1.4]: https://codeberg.org/beavernets/paulikit/releases/tag/v0.1.4
 [0.1.3]: https://codeberg.org/beavernets/paulikit/releases/tag/v0.1.3
