@@ -174,10 +174,8 @@ def test_streaming_checkpoint_resume_tolerates_over_recorded_chunk(tmp_path):
     landing between those two writes leaves the frame flushed but the
     marker still pointing at that same chunk, so resume recomputes and
     re-appends it, leaving two frames carrying the same chunk index in
-    the checkpoint file. Replaying both must still reach the exact
-    uninterrupted result: each frame holds the same deterministically
-    recomputed values, so the repeat is idempotent rather than
-    double-counted."""
+    the checkpoint file. Resuming must still reach the exact
+    uninterrupted result."""
     fixture = ALL_FIXTURES[-1]
     padded = fixture.padded_hamiltonian()
     checkpoint_path = tmp_path / "checkpoint.bin"

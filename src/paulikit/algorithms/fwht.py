@@ -692,9 +692,10 @@ def _iter_checkpoint_frames(
 
     Stops cleanly at the first frame that is incomplete (a crash
     mid-write) or absent from ``valid_indices`` (recorded but never
-    marked complete). Because a reader stops at the first such frame,
-    a duplicate can never survive to be read, which is what removes
-    the need for the old ``last_by_key`` deduplication entirely.
+    marked complete). Resuming cuts such a frame off before anything
+    is appended (``_repair_checkpoint``), so no duplicate can follow it,
+    which is what removes the need for the old ``last_by_key``
+    deduplication entirely.
     Corruption that is not a clean truncation - a bad magic in an
     earlier frame - still raises, since that is real damage rather
     than an interrupted append.
@@ -740,6 +741,84 @@ def _iter_checkpoint_frames(
             yield chunk_index, x, z, coeff
 
 
+def _repair_checkpoint(
+    checkpoint_path: Path, progress_path: Path, in_order: bool = False
+) -> set[int]:
+    """Prepare an existing checkpoint for appending, and return the
+    indices of the chunks it holds.
+
+    An interrupted run can leave a frame at the end that is torn, or
+    that is whole but not marked complete. Its chunk is computed again,
+    so the frame must be cut off first. Otherwise the new frames are
+    written behind it, and later readers find a chunk twice, stop too
+    early, or read the new frames as the rest of the torn one.
+
+    The file is cut after the last good frame: one that is whole,
+    marked complete and not a repetition, with only good frames before
+    it. With ``in_order``, for the sequential path, the chunks must
+    also be 0, 1, 2 and so on.
+
+    That must not delete a result which this progress file simply does
+    not describe, because it is missing, or because the other path wrote
+    the file. An interruption leaves one bad frame, behind good ones,
+    unless it hit the first chunk. So if two of these hold, nothing is
+    changed and ``ValueError`` is raised: there is no good frame, more
+    follows the bad one, the other path has a progress file here.
+
+    Only frames that are really there count as complete, in case a
+    system crash kept the progress record but lost the frame.
+    """
+    completed = _read_completed_indices(progress_path)
+    other_path_used = any(
+        _read_completed_indices(path)
+        for path in (
+            _checkpoint_progress_path(checkpoint_path),
+            _parallel_checkpoint_progress_path(checkpoint_path),
+        )
+        if path != progress_path
+    )
+    header_size = _CHECKPOINT_HEADER_STRUCT.size
+    found: set[int] = set()
+    good_end = 0
+    with open(checkpoint_path, "rb") as f:
+        size = f.seek(0, os.SEEK_END)
+        while size - good_end >= header_size:
+            f.seek(good_end)
+            chunk_index, n_terms, idx_dtype = _parse_checkpoint_frame_header(
+                f.read(header_size)
+            )
+            end = good_end + header_size + n_terms * (
+                2 * idx_dtype.itemsize + np.dtype(complex).itemsize
+            )
+            if end > size:
+                break
+            if (
+                chunk_index not in completed
+                or chunk_index in found
+                or (in_order and chunk_index != len(found))
+            ):
+                if (not found) + (end < size) + other_path_used >= 2:
+                    raise ValueError(
+                        f"cannot resume from {str(checkpoint_path)!r}: "
+                        f"{progress_path.name!r} is missing or does not "
+                        "describe its chunks. Use another path, or delete "
+                        "the file to start again"
+                    )
+                break
+            found.add(chunk_index)
+            good_end = end
+    if good_end < size:
+        os.truncate(checkpoint_path, good_end)
+
+    # A torn progress record would shift every record written after it.
+    if progress_path.exists():
+        progress_size = progress_path.stat().st_size
+        torn = progress_size % _PROGRESS_RECORD.size
+        if torn:
+            os.truncate(progress_path, progress_size - torn)
+    return found
+
+
 def _load_parallel_checkpoint(
     checkpoint_path: str | Path | None,
 ) -> tuple[set[int], Iterator[tuple[NDArray, NDArray, NDArray]] | None]:
@@ -766,10 +845,10 @@ def _load_parallel_checkpoint(
         return set(), None
     checkpoint_path = Path(checkpoint_path)
     progress_path = _parallel_checkpoint_progress_path(checkpoint_path)
-    if not checkpoint_path.exists() or not progress_path.exists():
+    if not checkpoint_path.exists():
         return set(), None
 
-    completed = _read_completed_indices(progress_path)
+    completed = _repair_checkpoint(checkpoint_path, progress_path)
     if not completed:
         return completed, None
 
@@ -805,10 +884,10 @@ def _append_parallel_checkpoint_chunk(
 
     The frame is written before the progress marker is appended, so a
     crash mid-write leaves the progress file not yet listing this
-    chunk: the frame is then either torn (and stops the reader) or
-    complete-but-unmarked (and is dropped by ``valid_indices``). Either
-    way the chunk is simply resubmitted on resume, and no duplicate can
-    reach a reader - which is why this format needs no deduplication.
+    chunk: the frame is then either torn or complete-but-unmarked.
+    Either way ``_repair_checkpoint`` cuts it off on resume and the
+    chunk is simply resubmitted, so no duplicate can reach a reader -
+    which is why this format needs no deduplication.
     """
     _append_checkpoint_frame(
         checkpoint_path, chunk_index, x_out, z_out, coeff_out, idx_dtype
@@ -841,14 +920,16 @@ def _load_checkpoint(
         return 0, None
     checkpoint_path = Path(checkpoint_path)
     progress_path = _checkpoint_progress_path(checkpoint_path)
-    if not checkpoint_path.exists() or not progress_path.exists():
+    if not checkpoint_path.exists():
         return 0, None
 
-    completed = _read_completed_indices(progress_path)
+    completed = _repair_checkpoint(
+        checkpoint_path, progress_path, in_order=True
+    )
     if not completed:
         return 0, None
-    # Sequential chunks complete strictly in order, so the recovered
-    # set is contiguous and the resume point is one past its maximum.
+    # The chunks are 0, 1, 2, ..., so the resume point is one past the
+    # maximum.
     next_chunk = max(completed) + 1
 
     def _frames() -> Iterator[tuple[NDArray, NDArray, NDArray]]:
@@ -877,8 +958,8 @@ def _append_checkpoint_chunk(
     O(1) write, unlike the earlier rewrite-the-whole-marker-as-JSON
     approach it replaced. The frame is written before the marker
     advances, so a crash mid-write leaves a torn or unmarked frame
-    that the reader drops, and that chunk is recomputed on resume
-    rather than silently corrupted.
+    that is cut off on resume (``_repair_checkpoint``), and that chunk
+    is recomputed rather than silently corrupted.
     """
     _append_checkpoint_frame(
         checkpoint_path, next_chunk - 1, x_out, z_out, coeff_out, idx_dtype
@@ -2559,9 +2640,9 @@ def parallel_decompose(
             binary chunk-framed format ``fwht_pauli_terms``/
             ``fwht_pauli_terms_iter`` use - one shared writer
             (``_append_checkpoint_frame``) and one shared reader
-            (``_iter_checkpoint_frames``) on both paths, so a
-            checkpoint written by either is resumable by the other
-            (see ``docs/tutorial.md``). Both paths use the same
+            (``_iter_checkpoint_frames``) on both paths. A result
+            written by the sequential path cannot be resumed here, or
+            the reverse: that raises ``ValueError``. Both paths use the same
             append-only progress marker: one 8-byte little-endian
             ``u64`` record per completed chunk, appended to a sibling
             ``<checkpoint_path>.progress.json``/
