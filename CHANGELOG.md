@@ -9,6 +9,14 @@ versions; see the README's Status section.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Threaded drain: errors and early stop.** An exception in a worker
+  thread of `parallel_decompose_arrays` now reaches the caller; before,
+  the caller waited forever. When the caller closes the generator or an
+  error is raised in its thread, the workers stop instead of computing
+  the remaining chunks first.
+
 ## [0.2.0] - 2026-11-06
 
 ### Added
