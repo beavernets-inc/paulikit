@@ -33,6 +33,10 @@ versions; see the README's Status section.
   the caller waited forever. When the caller closes the generator or an
   error is raised in its thread, the workers stop instead of computing
   the remaining chunks first.
+- **Threaded drain: two decompositions at once.** Starting a second
+  threaded `parallel_decompose_arrays` before the first was finished
+  replaced the operator of the first, whose remaining coefficients were
+  then wrong, without an error. All earlier versions had this problem.
 - **Threaded drain: bounded memory with a slow caller.** At most `16 *
   n_workers` finished chunks now wait for the caller, plus one per
   worker; large chunks have a lower limit, down to `2 * n_workers`.
