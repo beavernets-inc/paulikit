@@ -225,6 +225,7 @@ def _cmd_decompose_operator_file(args, write_path):
         executor=args.executor,
         eager_threads=args.eager_threads,
         operator_source=source,
+        assume_hermitian=not args.non_hermitian,
     )
     if progress is not None:
         for _x, _z, coeff in stream:
@@ -331,6 +332,7 @@ def _cmd_decompose_operator_file(args, write_path):
         executor=args.executor,
         eager_threads=args.eager_threads,
         operator_source=source,
+        assume_hermitian=not args.non_hermitian,
     )
     if progress is not None:
         for _x, _z, coeff in stream:
@@ -366,7 +368,21 @@ def cmd_decompose(args):
 
     operator_file = getattr(args, "operator_file", None)
     if operator_file is not None:
-        return _cmd_decompose_operator_file(args, write_path)
+        try:
+            return _cmd_decompose_operator_file(args, write_path)
+        except ValueError as exc:
+            # The library's advice names a Python argument; give the
+            # option instead. Any other ValueError is not ours.
+            advice = "; pass assume_hermitian=False"
+            if args.non_hermitian or advice not in str(exc):
+                raise
+            reason = str(exc).split(advice)[0]
+            print(
+                f"--operator-file: {reason}; use --non-hermitian to "
+                "decompose it anyway",
+                file=sys.stderr,
+            )
+            return 1
 
     n = args.n_oscillators
     spring_constants = _default_spring_constants(n)
@@ -783,6 +799,14 @@ def build_parser():
              "files. Default: PATH.buckets next to the operator file. "
              "Prefer a fast local SSD — Pass-1 is write-bound on the "
              "spill volume (avoid HDD/network FS).",
+    )
+    decompose_parser.add_argument(
+        "--non-hermitian", action="store_true",
+        help="With --operator-file, accept a matrix that is not "
+             "Hermitian; its coefficients are complex.\n"
+             "Without this flag such a matrix is an error, so a damaged "
+             "or mislabelled Hamiltonian file is not decomposed "
+             "silently.",
     )
     decompose_parser.add_argument(
         "--max-resident-buckets", type=int, default=2, metavar="K",

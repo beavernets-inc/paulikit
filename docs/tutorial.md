@@ -208,7 +208,8 @@ Related flags for the same large-$N$ / file-backed regime:
   sidecar JSON, or square `complex128` `.npy`) instead of the
   synthetic Hamiltonian. Requires `--parallel` and `--chunk-size`.
   Companion flags: `--operator-meta`, `--spill-dir`,
-  `--max-resident-buckets`. Details: {doc}`dense_out_of_core`.
+  `--max-resident-buckets`, `--non-hermitian`. Details:
+  {doc}`dense_out_of_core`.
 - `--write-chunks PATH` — write each completed chunk as binary PKCP
   frames (symplectic `x`, `z`, `coeff`) from the **main drain thread
   only**. Without this flag the CLI counts terms and discards chunk

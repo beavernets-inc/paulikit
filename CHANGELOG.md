@@ -9,6 +9,12 @@ versions; see the README's Status section.
 
 ## [Unreleased]
 
+### Added
+
+- **CLI: `--non-hermitian`** for `decompose --operator-file` accepts a
+  matrix that is not Hermitian. Without it such a file is still an
+  error.
+
 ### Changed
 
 - **Out-of-core dense input: files larger than memory.** Pass‑1 reads

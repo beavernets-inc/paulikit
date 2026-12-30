@@ -162,6 +162,8 @@ Requirements and behaviour:
   `--chunk-size`; default = chunk size), `--max-resident-buckets K`
   (default 2), `--write-chunks`, `--progress`, `--executor`,
   `--n-workers`.
+- `--non-hermitian` accepts a matrix that is not Hermitian (complex
+  coefficients). Without it such a file is an error.
 - Default spill directory if omitted: `PATH.buckets` beside the
   operator file.
 

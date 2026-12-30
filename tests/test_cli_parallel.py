@@ -187,3 +187,34 @@ def test_help_renders(capsys, command):
         parser.parse_args([*command, "--help"])
     assert exc.value.code == 0
     assert capsys.readouterr().out.strip()
+
+
+def test_operator_file_accepts_non_hermitian_only_when_asked(capsys, tmp_path):
+    """A non-Hermitian file is an error by default and decomposes with
+    --non-hermitian, giving the same term count as the library."""
+    from paulikit.algorithms.fwht import parallel_decompose_arrays
+
+    rng = np.random.default_rng(5)
+    H = rng.standard_normal((16, 16)) + 1j * rng.standard_normal((16, 16))
+    path = tmp_path / "H.npy"
+    np.save(path, H)
+    argv = [
+        "--operator-file", str(path), "--parallel",
+        "--chunk-size", "2", "--n-workers", "2",
+    ]
+    code, out = _run(capsys, *argv, "--spill-dir", str(tmp_path / "a"))
+    assert code == 1
+    assert "may not be Hermitian; use --non-hermitian" in out.err
+    assert "assume_hermitian" not in out.err
+
+    code, out = _run(
+        capsys, *argv, "--spill-dir", str(tmp_path / "b"), "--non-hermitian"
+    )
+    assert code == 0
+    expected = sum(
+        len(c)
+        for _x, _z, c in parallel_decompose_arrays(
+            H, chunk_size=2, n_workers=2, assume_hermitian=False
+        )
+    )
+    assert f"nonzero Pauli terms: {expected}" in out.out
