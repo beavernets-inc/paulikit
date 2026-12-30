@@ -10,6 +10,9 @@ That is visible to thread workers only, so the counting tests are
 thread-only; process workers are covered by the behavioural one.
 """
 
+import concurrent.futures
+import subprocess
+import sys
 import threading
 import time
 
@@ -149,3 +152,122 @@ def test_early_close_then_resume_is_complete(tmp_path, executor):
     full = sum(len(c) for _x, _z, c in parallel_decompose_arrays(
         op, chunk_size=CHUNK, n_workers=1, assume_dense=True))
     assert n == full
+
+
+def test_failed_submission_stops_the_running_workers(monkeypatch):
+    # For example the system refuses another thread, or Ctrl-C arrives.
+    # The workers already running fill the queue and wait for room.
+    real = concurrent.futures.ThreadPoolExecutor.submit
+    slices = []
+
+    def failing(pool, func, *args, **kwargs):
+        if func.__name__ == "_run_slice":
+            slices.append(func)
+            if len(slices) == 3:
+                raise RuntimeError("can't start new thread")
+        return real(pool, func, *args, **kwargs)
+
+    monkeypatch.setattr(
+        concurrent.futures.ThreadPoolExecutor, "submit", failing
+    )
+    with pytest.raises(RuntimeError, match="start new thread"):
+        _within(20, lambda: list(parallel_decompose_arrays(
+            _matrix(hermitian=True), chunk_size=CHUNK, n_workers=4,
+            executor="thread",
+        )))
+
+
+_EXIT_SCRIPT = """
+import sys, threading, time
+import numpy as np
+from paulikit.algorithms.fwht import parallel_decompose_arrays
+
+rng = np.random.default_rng(7)
+a = rng.standard_normal((512, 512))
+gen = parallel_decompose_arrays(
+    a + a.T, chunk_size=2, n_workers=4, executor="thread"
+)
+"""
+
+_EXIT_CASES = {
+    # The generator is still referenced when the interpreter exits.
+    "end": ("next(gen); time.sleep(0.5)", 0, ""),
+    "break": ("for chunk in gen: break\ntime.sleep(0.5)", 0, ""),
+    "sys.exit": ("next(gen); time.sleep(0.5); sys.exit(3)", 3, ""),
+    "exception": ("next(gen); time.sleep(0.5); 1 / 0", 1, ""),
+    # Any other thread must get every chunk, however slowly it reads.
+    "reader thread": (
+        """
+started = threading.Event()
+
+def read():
+    n = 0
+    for chunk in gen:
+        n += 1
+        if n == 1:
+            started.set()
+            time.sleep(1.5)
+    print("chunks", n, flush=True)
+
+threading.Thread(target=read).start()
+started.wait()
+""",
+        0,
+        "chunks 256",
+    ),
+    # The main thread read last; the next reader has not begun yet.
+    "hand-over": (
+        """
+def read():
+    time.sleep(1.5)
+    print("chunks", 1 + sum(1 for chunk in gen), flush=True)
+
+next(gen)
+threading.Thread(target=read).start()
+""",
+        0,
+        "chunks 256",
+    ),
+    # Continued after the workers have stopped: an error, not a result
+    # that silently ends early.
+    "too late": (
+        """
+import atexit
+
+def read():
+    try:
+        for chunk in gen:
+            pass
+        print("ended normally", flush=True)
+    except RuntimeError as exc:
+        print(exc, flush=True)
+
+atexit.register(read)
+next(gen)
+""",
+        0,
+        "the result is incomplete",
+    ),
+    # Two of them must not take each other's workers for readers.
+    "two generators": (
+        """
+other = parallel_decompose_arrays(
+    a + a.T, chunk_size=2, n_workers=4, executor="thread"
+)
+next(gen); next(other); time.sleep(0.5)
+""",
+        0,
+        "",
+    ),
+}
+
+
+@pytest.mark.parametrize("case", _EXIT_CASES)
+def test_interpreter_exits_with_an_unfinished_generator(case):
+    body, status, output = _EXIT_CASES[case]
+    done = subprocess.run(
+        [sys.executable, "-c", _EXIT_SCRIPT + body],
+        capture_output=True, text=True, timeout=60,
+    )
+    assert done.returncode == status, done.stderr
+    assert output in done.stdout
