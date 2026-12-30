@@ -29,6 +29,11 @@ cdef extern from "pass1_scatter.h":
         const double *operator_data, int64_t dim, int64_t x_lo,
         int64_t height, double *bucket_data
     ) nogil
+    int paulikit_pass1_concurrent_reads() nogil
+    int paulikit_pass1_fill_bucket_from_fd(
+        int fd, int64_t data_offset, int64_t dim, int64_t x_lo,
+        int64_t height, int n_threads, double *bucket_data
+    ) nogil
     int paulikit_spill_write_c128(
         const char *path, const double *data, int64_t n_complex
     ) nogil
@@ -152,6 +157,48 @@ def fill_bucket_from_operator(cnp.ndarray operator, *, int64_t x_lo, cnp.ndarray
         paulikit_pass1_fill_bucket_from_operator(
             op_data, dim, x_lo, height, bucket_data
         )
+
+
+def concurrent_reads():
+    """Whether this build can keep several block reads in flight."""
+    return bool(paulikit_pass1_concurrent_reads())
+
+
+def fill_bucket_from_fd(
+    int fd,
+    *,
+    int64_t data_offset,
+    int64_t x_lo,
+    int n_threads,
+    cnp.ndarray bucket,
+):
+    """Fill one spill tile with block reads from an open operator file.
+
+    Same result as :func:`fill_bucket_from_operator` on a memmap.
+    ``n_threads`` is the number of reads in flight. Requires a
+    power-of-two tile height and ``x_lo`` a multiple of it. Releases
+    the GIL.
+    """
+    if bucket.ndim != 2:
+        raise ValueError(f"bucket must be 2-D, got {bucket.ndim}-D")
+    if bucket.dtype != np.complex128:
+        raise ValueError(f"bucket must be complex128, got {bucket.dtype}")
+    if not bucket.flags["C_CONTIGUOUS"]:
+        raise ValueError("bucket must be C-contiguous")
+
+    cdef int64_t height = bucket.shape[0]
+    cdef int64_t dim = bucket.shape[1]
+    if dim < 1 or (dim & (dim - 1)) != 0:
+        raise ValueError(f"dim must be a power of two, got {dim}")
+    cdef double *data = <double *> cnp.PyArray_DATA(bucket)
+    cdef int rc
+
+    with nogil:
+        rc = paulikit_pass1_fill_bucket_from_fd(
+            fd, data_offset, dim, x_lo, height, n_threads, data
+        )
+    if rc != 0:
+        raise OSError(errno, os.strerror(errno))
 
 
 def write_c128_file(path, cnp.ndarray bucket):

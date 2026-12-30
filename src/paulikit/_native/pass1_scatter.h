@@ -83,6 +83,35 @@ void paulikit_pass1_fill_bucket_from_operator(
     double *bucket_data
 );
 
+/* 1 if this build can keep several reads in flight (OpenMP), else 0. */
+int paulikit_pass1_concurrent_reads(void);
+
+/* Fill one spill tile by reading the operator file with pread().
+ *
+ * Same result as paulikit_pass1_fill_bucket_from_operator on a memmap
+ * of the file. For fixed p, the q = p ⊕ (x_lo+r) with 0 <= r < height
+ * are exactly the `height` consecutive columns starting at
+ * (p ⊕ x_lo) & ~(height-1), because height is a power of two and x_lo
+ * a multiple of it. So each operator row contributes one contiguous
+ * block of height * 16 bytes, fetched here with one request instead of
+ * one page fault per 4 KiB.
+ *
+ * `n_threads` requests are in flight at once (OpenMP builds); it is an
+ * I/O depth and may exceed the core count. `data_offset` is the byte
+ * offset of H[0, 0]. Requires dim and height to be powers of two and
+ * x_lo % height == 0 (EINVAL otherwise).
+ * Returns 0, or -1 with errno set (EIO on a short file).
+ */
+int paulikit_pass1_fill_bucket_from_fd(
+    int fd,
+    int64_t data_offset,
+    int64_t dim,
+    int64_t x_lo,
+    int64_t height,
+    int n_threads,
+    double *bucket_data
+);
+
 /* Write a contiguous complex128 buffer to `path` (create/truncate).
  *
  * Uses large POSIX write() chunks (and posix_fallocate when available)

@@ -12,7 +12,6 @@ from paulikit.algorithms.dense_bucketed import DenseBucketedSource
 from paulikit.algorithms.operator_source import DenseResidentSource
 
 
-
 def _random_hermitian(n_qubits: int, seed: int = 0) -> np.ndarray:
     rng = np.random.default_rng(seed)
     dim = 2**n_qubits
@@ -242,3 +241,122 @@ def test_from_complex128_file_decoupled_bit_identical(tmp_path: Path):
         max_resident_buckets=1,
     )
     _assert_matches_resident(operator, bucketed)
+
+
+@pytest.mark.parametrize("spill_rows", [2, 16, 64])
+@pytest.mark.parametrize("npy", [False, True])
+def test_block_reads_match_memmap_route(tmp_path, monkeypatch, spill_rows, npy):
+    """Both Pass-1 routes must write byte-identical spill tiles, for
+    either file layout (.npy has a header before the payload)."""
+    import paulikit.algorithms.dense_bucketed as mod
+
+    native = pytest.importorskip("paulikit._native.pass1_scatter_native")
+    if not native.concurrent_reads():
+        pytest.skip("built without OpenMP; the block route is not used")
+    rng = np.random.default_rng(11)
+    H = rng.standard_normal((64, 64)) + 1j * rng.standard_normal((64, 64))
+    path = tmp_path / ("H.npy" if npy else "H.c128")
+    if npy:
+        np.save(path, H)
+    else:
+        H.tofile(path)
+    offset = path.stat().st_size - H.nbytes
+
+    tiles = []
+    calls = []
+    real = native.fill_bucket_from_fd
+    monkeypatch.setattr(mod, "_PASS1_MIN_BLOCK_BYTES", 0)
+    monkeypatch.setattr(
+        native, "fill_bucket_from_fd",
+        lambda *a, **k: (calls.append(1), real(*a, **k)),
+    )
+    for name, fits in (("blocks", False), ("memmap", True)):
+        monkeypatch.setattr(mod, "_fits_in_page_cache", lambda *a, f=fits: f)
+        out = tmp_path / name
+        DenseBucketedSource.from_complex128_file(
+            path, dim=64, chunk_size=2, spill_bucket_rows=spill_rows,
+            spill_dir=out, data_offset=offset,
+        )
+        tiles.append([p.read_bytes() for p in sorted(out.iterdir())])
+    assert len(calls) == 64 // spill_rows  # only the "blocks" build
+    assert len(tiles[0]) == 64 // spill_rows
+    assert tiles[0] == tiles[1]
+
+
+def test_block_read_reports_a_truncated_file(tmp_path):
+    native = pytest.importorskip("paulikit._native.pass1_scatter_native")
+    path = tmp_path / "short.c128"
+    path.write_bytes(b"\0" * (64 * 64 * 16 - 16))
+    tile = np.zeros((64, 64), dtype=np.complex128)
+    with path.open("rb") as fh, pytest.raises(OSError):
+        native.fill_bucket_from_fd(
+            fh.fileno(), data_offset=0, x_lo=0, n_threads=4, bucket=tile
+        )
+
+
+def test_route_follows_the_available_memory(monkeypatch):
+    import paulikit.algorithms.dense_bucketed as mod
+
+    for available, fits in ((None, True), (1600, True), (1599, False)):
+        monkeypatch.setattr(mod, "_available_memory_bytes", lambda a=available: a)
+        assert mod._fits_in_page_cache(1000, 100) is fits
+
+
+def test_cgroup_limit_is_the_smallest_on_the_path(tmp_path):
+    from paulikit.algorithms.dense_bucketed import _cgroup_memory_limit
+
+    member = tmp_path / "cgroup"
+    member.write_text("0::/job/step\n")
+    root = tmp_path / "fs"
+    step = root / "job" / "step"
+    step.mkdir(parents=True)
+    assert _cgroup_memory_limit(member, root) is None
+    (step / "memory.max").write_text("max\n")
+    assert _cgroup_memory_limit(member, root) is None
+    (root / "job" / "memory.max").write_text("4096\n")
+    assert _cgroup_memory_limit(member, root) == 4096
+    (step / "memory.max").write_text("8192\n")
+    assert _cgroup_memory_limit(member, root) == 4096
+    assert _cgroup_memory_limit(tmp_path / "absent", root) is None
+
+
+@pytest.mark.parametrize(
+    "dim,spill_rows,blocks", [(512, 256, True), (512, 128, False), (16, 256, False)]
+)
+def test_block_route_limits(tmp_path, monkeypatch, dim, spill_rows, blocks):
+    """Real threshold: blocks of at least 4 KiB, tiles no taller than
+    the matrix. The result is right on either side of it."""
+    import paulikit.algorithms.dense_bucketed as mod
+
+    native = pytest.importorskip("paulikit._native.pass1_scatter_native")
+    calls = []
+    real = native.fill_bucket_from_fd
+    monkeypatch.setattr(
+        native, "fill_bucket_from_fd",
+        lambda *a, **k: (calls.append(1), real(*a, **k)),
+    )
+    monkeypatch.setattr(mod, "_fits_in_page_cache", lambda *a: False)
+    H = np.random.default_rng(3).standard_normal((dim, dim)).astype(complex)
+    path = tmp_path / "H.c128"
+    H.tofile(path)
+    src = DenseBucketedSource.from_complex128_file(
+        path, dim=dim, chunk_size=2, spill_bucket_rows=spill_rows,
+        spill_dir=tmp_path / "s",
+    )
+    assert bool(calls) is (blocks and native.concurrent_reads())
+    q = np.arange(dim)
+    for x in (0, dim - 2):
+        got = src.gather_chunk(x, 2)
+        for r in range(2):
+            np.testing.assert_array_equal(got[r], H[q ^ (x + r), q])
+
+
+def test_block_read_rejects_a_dim_that_is_not_a_power_of_two(tmp_path):
+    native = pytest.importorskip("paulikit._native.pass1_scatter_native")
+    path = tmp_path / "H.c128"
+    np.zeros((96, 96), dtype=np.complex128).tofile(path)
+    tile = np.zeros((32, 96), dtype=np.complex128)
+    with path.open("rb") as fh, pytest.raises(ValueError, match="power of two"):
+        native.fill_bucket_from_fd(
+            fh.fileno(), data_offset=0, x_lo=64, n_threads=2, bucket=tile
+        )
