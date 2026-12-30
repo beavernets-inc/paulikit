@@ -3383,6 +3383,9 @@ def parallel_decompose_arrays(
                 # n_slices workers are done without polling.
                 results_q: _stream_queue.SimpleQueue = _stream_queue.SimpleQueue()
                 _SLICE_DONE = object()
+                # Set when the caller leaves the loop below early or a
+                # worker fails. Workers read it before each chunk.
+                stopping = False
 
                 def _steal(my_index: int):
                     """Take one item from whichever OTHER worker's
@@ -3426,46 +3429,61 @@ def parallel_decompose_arrays(
                     return None
 
                 def _run_slice(slice_index: int, my_slice) -> None:
-                    if pin_cpus:
-                        _pin_current_process_to_cpu(
-                            pin_cpus[slice_index % len(pin_cpus)]
-                        )
-                    while True:
-                        try:
-                            ci, cs_, ce_ = my_slice.popleft()
-                        except IndexError:
-                            item = _steal(slice_index)
+                    nonlocal stopping
+                    try:
+                        if pin_cpus:
+                            _pin_current_process_to_cpu(
+                                pin_cpus[slice_index % len(pin_cpus)]
+                            )
+                        while not stopping:
+                            try:
+                                item = my_slice.popleft()
+                            except IndexError:
+                                item = _steal(slice_index)
                             if item is None:
                                 break
-                            ci, cs_, ce_ = item
-                        results_q.put(_parallel_worker_chunk(ci, cs_, ce_))
-                    results_q.put(_SLICE_DONE)
+                            results_q.put(_parallel_worker_chunk(*item))
+                    except BaseException:
+                        # Reported by future.result() below. Stop the
+                        # other workers instead of finishing a run
+                        # whose result is already incomplete.
+                        stopping = True
+                        raise
+                    finally:
+                        # Always sent: without it a failed worker
+                        # leaves the consumer waiting forever.
+                        results_q.put(_SLICE_DONE)
 
                 slice_futures = [
                     pool.submit(_run_slice, i, s)
                     for i, s in enumerate(slices)
                 ]
 
-                done_slices = 0
-                while done_slices < len(slices):
-                    item = results_q.get()
-                    if item is _SLICE_DONE:
-                        done_slices += 1
-                        continue
-                    chunk_index, chunk_x_out, z_idx, chunk_coeff_out = item
+                try:
+                    done_slices = 0
+                    while done_slices < len(slices):
+                        item = results_q.get()
+                        if item is _SLICE_DONE:
+                            done_slices += 1
+                            continue
+                        chunk_index, chunk_x_out, z_idx, chunk_coeff_out = item
 
-                    chunk_sink.write_parallel_chunk(
-                        completed_indices,
-                        chunk_index, chunk_x_out, z_idx,
-                        chunk_coeff_out, idx_dtype,
-                    )
-
-                    if assume_hermitian:
-                        _check_hermitian_violation(
-                            chunk_coeff_out, atol, chunk_x_out,
-                            z_idx, n_qubits
+                        chunk_sink.write_parallel_chunk(
+                            completed_indices,
+                            chunk_index, chunk_x_out, z_idx,
+                            chunk_coeff_out, idx_dtype,
                         )
-                    yield chunk_x_out, z_idx, chunk_coeff_out
+
+                        if assume_hermitian:
+                            _check_hermitian_violation(
+                                chunk_coeff_out, atol, chunk_x_out,
+                                z_idx, n_qubits
+                            )
+                        yield chunk_x_out, z_idx, chunk_coeff_out
+                finally:
+                    # Normal end, error, or generator close: let every
+                    # worker leave before the pool joins them.
+                    stopping = True
 
                 # Propagate any exception raised inside a worker's
                 # slice (e.g. a genuine non-Hermitian input the
