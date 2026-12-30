@@ -72,6 +72,7 @@ total.
 
 from __future__ import annotations
 
+import json
 import os
 import struct
 import threading
@@ -819,8 +820,147 @@ def _repair_checkpoint(
     return found
 
 
+def _checkpoint_settings_path(checkpoint_path: str | Path) -> Path:
+    return Path(str(checkpoint_path) + ".settings.json")
+
+
+def _check_checkpoint_settings(
+    checkpoint_path: Path, settings: dict
+) -> bool:
+    """Compare the settings stored next to a checkpoint with those of
+    this run. Raises ``ValueError`` if they differ; returns whether
+    there was anything to compare (0.2.0 and earlier stored nothing).
+
+    A chunk index stands for certain rows only together with
+    ``chunk_size``. With another one, the chunks still to be computed
+    would repeat some rows and leave out others. A stored ``None``
+    means unknown.
+    """
+    path = _checkpoint_settings_path(checkpoint_path)
+    if not path.exists():
+        return False
+    try:
+        stored = json.loads(path.read_text())
+        differing = [
+            k for k in settings if stored[k] not in (None, settings[k])
+        ]
+    except (ValueError, KeyError, TypeError) as exc:
+        raise ValueError(
+            f"cannot resume from {str(checkpoint_path)!r}: {path.name!r} "
+            "is not readable. Without that file, the chunks are checked "
+            "by their contents"
+        ) from exc
+    if differing:
+        was = ", ".join(f"{k}={stored[k]}" for k in differing)
+        now = ", ".join(f"{k}={settings[k]}" for k in differing)
+        raise ValueError(
+            f"cannot resume from {str(checkpoint_path)!r}: it was written "
+            f"with {was}, this run has {now}. Use the same settings, or "
+            "another path"
+        )
+    return True
+
+
+def _stored_chunk_size(checkpoint_path: str | Path | None) -> int | None:
+    """The ``chunk_size`` of an existing checkpoint, or ``None``.
+
+    For a caller who did not choose one: the automatic choice depends
+    on the number of workers and the memory, so it can differ from the
+    interrupted run.
+    """
+    if checkpoint_path is None or not Path(checkpoint_path).exists():
+        return None
+    try:
+        text = _checkpoint_settings_path(checkpoint_path).read_text()
+        return max(1, int(json.loads(text)["chunk_size"]))
+    except (OSError, ValueError, KeyError, TypeError):
+        return None  # reported by _check_checkpoint_settings
+
+
+def _write_checkpoint_settings(checkpoint_path: Path, settings: dict) -> None:
+    # Replaced in one step, so that an interrupt cannot leave half of it.
+    path = _checkpoint_settings_path(checkpoint_path)
+    unfinished = Path(str(path) + ".tmp")
+    unfinished.write_text(json.dumps(settings) + "\n")
+    os.replace(unfinished, path)
+
+
+def _check_checkpoint_rows(
+    checkpoint_path: Path, active_x: NDArray, chunk_size: int
+) -> None:
+    """For a checkpoint without stored settings: check that the first
+    and last term of each frame are in the rows of its chunk. Raises
+    ``ValueError`` if not. Reads two values per frame.
+
+    Chunk 0 starts at row 0 with any ``chunk_size``. If no other chunk
+    has terms, it must reach the last of its rows, or a larger
+    ``chunk_size`` would go unnoticed. This refuses a right
+    ``chunk_size`` if that last row has no terms.
+    """
+    header_size = _CHECKPOINT_HEADER_STRUCT.size
+    mismatch = ValueError(
+        f"cannot resume from {str(checkpoint_path)!r}: its chunks do not "
+        f"match chunk_size={chunk_size} for this operator. Use the "
+        "chunk_size it was written with, or another path"
+    )
+    highest = last_x = -1
+    with open(checkpoint_path, "rb") as f:
+        while raw_header := f.read(header_size):
+            index, n_terms, idx_dtype = _parse_checkpoint_frame_header(
+                raw_header
+            )
+            start = f.tell()
+            width = idx_dtype.itemsize
+            if n_terms:
+                rows = active_x[index * chunk_size:(index + 1) * chunk_size]
+                for term in (0, n_terms - 1):
+                    f.seek(start + term * width)
+                    x = np.frombuffer(f.read(width), dtype=idx_dtype)[0]
+                    if not (len(rows) and rows[0] <= x <= rows[-1]):
+                        raise mismatch
+                last_x = x
+                highest = max(highest, index)
+            f.seek(
+                start + n_terms * (2 * width + np.dtype(complex).itemsize)
+            )
+    if highest <= 0 and last_x != active_x[:chunk_size][-1]:
+        raise mismatch
+
+
+def _open_checkpoint(
+    checkpoint_path: Path,
+    progress_path: Path,
+    active_x: NDArray | None,
+    settings: dict | None,
+    in_order: bool = False,
+) -> set[int]:
+    """Check and repair an existing checkpoint, or prepare a new one.
+    Returns the indices of the chunks it holds. The operator itself is
+    not compared."""
+    has_chunks = checkpoint_path.exists() and bool(
+        _read_completed_indices(progress_path)
+    )
+    known = False
+    if has_chunks and settings is not None:
+        known = _check_checkpoint_settings(checkpoint_path, settings)
+    completed = (
+        _repair_checkpoint(checkpoint_path, progress_path, in_order)
+        if checkpoint_path.exists() else set()
+    )
+    if settings is not None and not known:
+        if completed:
+            _check_checkpoint_rows(
+                checkpoint_path, active_x, settings["chunk_size"]
+            )
+            settings = {**settings, "atol": None}  # cannot be checked
+        _write_checkpoint_settings(checkpoint_path, settings)
+    return completed
+
+
 def _load_parallel_checkpoint(
     checkpoint_path: str | Path | None,
+    active_x: NDArray | None = None,
+    settings: dict | None = None,
 ) -> tuple[set[int], Iterator[tuple[NDArray, NDArray, NDArray]] | None]:
     """Read an existing *parallel* checkpoint, if any.
 
@@ -845,10 +985,9 @@ def _load_parallel_checkpoint(
         return set(), None
     checkpoint_path = Path(checkpoint_path)
     progress_path = _parallel_checkpoint_progress_path(checkpoint_path)
-    if not checkpoint_path.exists():
-        return set(), None
-
-    completed = _repair_checkpoint(checkpoint_path, progress_path)
+    completed = _open_checkpoint(
+        checkpoint_path, progress_path, active_x, settings
+    )
     if not completed:
         return completed, None
 
@@ -899,6 +1038,8 @@ def _append_parallel_checkpoint_chunk(
 
 def _load_checkpoint(
     checkpoint_path: str | Path | None,
+    active_x: NDArray | None = None,
+    settings: dict | None = None,
 ) -> tuple[int, Iterator[tuple[NDArray, NDArray, NDArray]] | None]:
     """Read an existing *sequential* checkpoint, if any.
 
@@ -920,11 +1061,8 @@ def _load_checkpoint(
         return 0, None
     checkpoint_path = Path(checkpoint_path)
     progress_path = _checkpoint_progress_path(checkpoint_path)
-    if not checkpoint_path.exists():
-        return 0, None
-
-    completed = _repair_checkpoint(
-        checkpoint_path, progress_path, in_order=True
+    completed = _open_checkpoint(
+        checkpoint_path, progress_path, active_x, settings, in_order=True
     )
     if not completed:
         return 0, None
@@ -1193,7 +1331,12 @@ def _iter_chunked_coefficients(
     chunk_starts = list(range(0, n_active, chunk_size))
     if chunk_plan is not None:
         chunk_plan["n_chunks"] = len(chunk_starts)
-    resume_from, checkpoint_frames = _load_checkpoint(checkpoint_path)
+    resume_from, checkpoint_frames = _load_checkpoint(
+        checkpoint_path, active_x, {
+        "chunk_size": int(chunk_size), "dim": int(dim),
+        "rows": int(n_active), "atol": float(atol),
+    },
+    )
     idx_dtype = _index_dtype_for_dim(dim)
     # Construct once: drain always calls sink.write_* (NullChunkSink when
     # checkpoint_path is None) so the per-chunk path stays branchless.
@@ -2658,6 +2801,11 @@ def parallel_decompose(
             order. The two progress markers use distinct file suffixes
             so they never collide; resume here re-submits every chunk
             index not already in that set, regardless of position.
+            ``chunk_size`` and ``atol`` are kept in
+            ``<checkpoint_path>.settings.json``; resuming with other
+            values raises ``ValueError``. Without ``chunk_size``, the
+            stored one is used. That the operator is the same one is
+            not checked.
 
     Yields:
         One ``dict`` per completed chunk, same value-type contract as
@@ -2709,6 +2857,8 @@ def parallel_decompose(
     n_workers = _resolve_n_workers(n_workers)
 
     if chunk_size is None:
+        chunk_size = _stored_chunk_size(checkpoint_path)
+    if chunk_size is None:
         fixed_resident_bytes = _per_worker_resident_bytes(
             operator, is_sparse_input, len(p_nz)
         )
@@ -2735,7 +2885,12 @@ def parallel_decompose(
         )
 
     chunk_starts = list(range(0, n_active, chunk_size))
-    completed_indices, checkpoint_frames = _load_parallel_checkpoint(checkpoint_path)
+    completed_indices, checkpoint_frames = _load_parallel_checkpoint(
+        checkpoint_path, active_x, {
+            "chunk_size": int(chunk_size), "dim": int(dim),
+            "rows": int(n_active), "atol": float(atol),
+        },
+    )
     idx_dtype = _index_dtype_for_dim(dim)
     chunk_sink = _make_chunk_sink(checkpoint_path)
     if checkpoint_frames is not None:
@@ -3093,6 +3248,8 @@ def parallel_decompose_arrays(
     n_workers = _resolve_n_workers(n_workers)
 
     if chunk_size is None:
+        chunk_size = _stored_chunk_size(checkpoint_path)
+    if chunk_size is None:
         if operator is not None:
             fixed_resident_bytes = _per_worker_resident_bytes(
                 operator, is_sparse_input, len(p_nz)
@@ -3215,7 +3372,12 @@ def parallel_decompose_arrays(
     chunk_starts = list(range(0, n_active, chunk_size))
     if chunk_plan is not None:
         chunk_plan["n_chunks"] = len(chunk_starts)
-    completed_indices, checkpoint_frames = _load_parallel_checkpoint(checkpoint_path)
+    completed_indices, checkpoint_frames = _load_parallel_checkpoint(
+        checkpoint_path, active_x, {
+            "chunk_size": int(chunk_size), "dim": int(dim),
+            "rows": int(n_active), "atol": float(atol),
+        },
+    )
     idx_dtype = _index_dtype_for_dim(dim)
     chunk_sink = _make_chunk_sink(checkpoint_path)
     if checkpoint_frames is not None:

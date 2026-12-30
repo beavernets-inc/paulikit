@@ -34,14 +34,14 @@ def _operator():
     return a + a.T
 
 
-def _run(path, checkpoint, chunk_size=4):
+def _run(path, checkpoint, chunk_size=4, **kwargs):
     """List of (label, value), so that a repeated term is seen."""
     if path == "sequential":
         return [
             item
             for terms in fwht_pauli_terms_iter(
                 _operator(), chunk_size=chunk_size,
-                checkpoint_path=checkpoint,
+                checkpoint_path=checkpoint, **kwargs,
             )
             for item in terms.items()
         ]
@@ -49,7 +49,7 @@ def _run(path, checkpoint, chunk_size=4):
         item
         for x, z, c in parallel_decompose_arrays(
             _operator(), chunk_size=chunk_size, n_workers=2, executor=path,
-            checkpoint_path=checkpoint,
+            checkpoint_path=checkpoint, **kwargs,
         )
         for item in terms_from_arrays(x, z, c, N_QUBITS).items()
     ]
@@ -228,3 +228,112 @@ def test_interrupt_in_the_first_chunk(tmp_path, monkeypatch, path):
 
     _assert_complete(_run(path, checkpoint))
     _assert_complete(_read(checkpoint))
+
+
+@pytest.mark.parametrize("path", PATHS)
+@pytest.mark.parametrize("stored", [True, False], ids=["new", "0.2.0"])
+@pytest.mark.parametrize("other", [2, 3, 6, 8])
+def test_other_chunk_size_is_refused(
+    tmp_path, monkeypatch, path, stored, other
+):
+    checkpoint = tmp_path / "c.bin"
+    _interrupt(path, checkpoint, monkeypatch, "unmarked")
+    settings = tmp_path / "c.bin.settings.json"
+    if not stored:
+        settings.unlink()  # earlier versions did not write it
+
+    with pytest.raises(ValueError, match="cannot resume.*chunk_size="):
+        _run(path, checkpoint, chunk_size=other)
+
+    # Nothing is lost: the right one still works.
+    _assert_complete(_run(path, checkpoint))
+    _assert_complete(_read(checkpoint))
+    assert settings.exists()
+
+
+@pytest.mark.parametrize("path", PATHS)
+def test_other_atol_is_refused(tmp_path, monkeypatch, path):
+    checkpoint = tmp_path / "c.bin"
+    _interrupt(path, checkpoint, monkeypatch, "unmarked")
+    with pytest.raises(ValueError, match="atol="):
+        _run(path, checkpoint, atol=1e-3)
+
+
+@pytest.mark.parametrize("path", PATHS)
+@pytest.mark.parametrize("empty_chunks", [0, 2])
+@pytest.mark.parametrize("other", [2, 3, 5, 8, DIM])
+def test_old_file_with_terms_in_the_first_chunk_only(
+    tmp_path, path, empty_chunks, other
+):
+    checkpoint = tmp_path / "c.bin"
+    _run(path, checkpoint)
+    frames = {f[0]: f for f in iter_checkpoint_chunks(checkpoint)}
+    checkpoint.unlink()
+    (tmp_path / "c.bin.settings.json").unlink()
+    index, x, z, c = frames[0]
+    fwht_module._append_checkpoint_frame(checkpoint, 0, x, z, c, x.dtype)
+    progress = tmp_path / ("c.bin" + PROGRESS_SUFFIX[path])
+    progress.write_bytes(bytes(8))
+    for i in range(1, empty_chunks + 1):
+        fwht_module._append_checkpoint_frame(
+            checkpoint, i, x[:0], z[:0], c[:0], x.dtype
+        )
+        fwht_module._append_progress_record(progress, i)
+
+    with pytest.raises(ValueError, match="do not match chunk_size="):
+        _run(path, checkpoint, chunk_size=other)
+    if empty_chunks:
+        return
+    _assert_complete(_run(path, checkpoint))
+    _assert_complete(_read(checkpoint))
+
+
+@pytest.mark.parametrize("executor", ["thread", "process"])
+def test_default_chunk_size_is_taken_from_the_checkpoint(
+    tmp_path, monkeypatch, executor
+):
+    # The automatic choice depends on the workers and the memory.
+    checkpoint = tmp_path / "c.bin"
+    _interrupt(executor, checkpoint, monkeypatch, "unmarked")
+    monkeypatch.setattr(
+        fwht_module, "_recommended_parallel_chunk_size", lambda *a, **k: 7
+    )
+    _assert_complete(_run(executor, checkpoint, chunk_size=None))
+    _assert_complete(_read(checkpoint))
+
+
+def test_default_chunk_size_of_the_labelled_function(tmp_path, monkeypatch):
+    checkpoint = tmp_path / "c.bin"
+    _interrupt("process", checkpoint, monkeypatch, "unmarked")
+    monkeypatch.setattr(
+        fwht_module, "_recommended_parallel_chunk_size", lambda *a, **k: 7
+    )
+    _assert_complete([
+        item
+        for terms in fwht_module.parallel_decompose(
+            _operator(), n_workers=2, checkpoint_path=checkpoint
+        )
+        for item in terms.items()
+    ])
+
+
+@pytest.mark.parametrize("path", PATHS)
+def test_unreadable_settings_are_reported(tmp_path, path):
+    checkpoint = tmp_path / "c.bin"
+    _run(path, checkpoint)
+    settings = tmp_path / "c.bin.settings.json"
+    settings.write_text("{")
+    with pytest.raises(ValueError, match="not readable"):
+        _run(path, checkpoint)
+    settings.unlink()
+    _assert_complete(_run(path, checkpoint))
+
+
+@pytest.mark.parametrize("path", PATHS)
+def test_settings_of_a_deleted_checkpoint_do_not_matter(tmp_path, path):
+    checkpoint = tmp_path / "c.bin"
+    _run(path, checkpoint)
+    checkpoint.unlink()
+    _assert_complete(_run(path, checkpoint, chunk_size=8))
+    _assert_complete(_read(checkpoint))
+    _assert_complete(_run(path, checkpoint, chunk_size=8))

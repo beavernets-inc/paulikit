@@ -41,6 +41,12 @@ versions; see the README's Status section.
   progress file is missing, or was written by the other of the
   sequential and parallel paths, raises `ValueError` instead of being
   appended to. All earlier versions had this problem.
+- **Checkpoints: resuming with another `chunk_size`.** This repeated some
+  terms and left out others, without an error. `chunk_size` and `atol`
+  are now kept in `<path>.settings.json`, and other values raise
+  `ValueError`. Without `chunk_size` the stored one is used. For files
+  from earlier versions the chunk size is checked by their contents, and
+  `atol` is not checked. All earlier versions had this problem.
 - **Threaded drain: two decompositions at once.** Starting a second
   threaded `parallel_decompose_arrays` before the first was finished
   replaced the operator of the first, whose remaining coefficients were
