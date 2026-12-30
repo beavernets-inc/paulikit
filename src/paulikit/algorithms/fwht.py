@@ -2795,6 +2795,11 @@ def parallel_decompose_arrays(
         no surviving terms yields three empty arrays rather than being
         skipped, so chunk count is stable.
 
+        With ``executor="thread"``, a caller slower than the workers
+        makes them pause once 16 finished chunks per worker wait
+        (fewer for large chunks, down to 2). Closing the generator
+        stops the workers after the chunk they are computing.
+
     Raises:
         ValueError: If ``assume_hermitian=True`` and any coefficient
             has a non-negligible imaginary part. Checked per chunk, so

@@ -22,6 +22,9 @@ versions; see the README's Status section.
   does not fit in the available memory. Before, page-fault read-ahead
   read most of the file again for every spill tile. Files that fit are
   read as before.
+- **Docs.** The README, tutorial and out-of-core page now describe how
+  Pass‑1 reads the file, the limit on waiting chunks, and non-Hermitian
+  input from the command line.
 
 ### Fixed
 
@@ -30,9 +33,10 @@ versions; see the README's Status section.
   the caller waited forever. When the caller closes the generator or an
   error is raised in its thread, the workers stop instead of computing
   the remaining chunks first.
-- **Threaded drain: bounded memory with a slow caller.** At most
-  `16 * n_workers` finished chunks now wait for the caller, plus one per
-  worker. Before, a caller slower than the workers let the whole result
+- **Threaded drain: bounded memory with a slow caller.** At most `16 *
+  n_workers` finished chunks now wait for the caller, plus one per
+  worker; large chunks have a lower limit, down to `2 * n_workers`.
+  Before, a caller slower than the workers let the whole result
   accumulate in memory.
 
 ## [0.2.0] - 2026-11-06

@@ -23,20 +23,22 @@ time.
 
 `paulikit` addresses that directly:
 
-- **Streaming output.** Peak resident memory is bounded by the chunk
-  size, not by the term count, so it stays roughly flat as the problem
-  grows: measured peak resident set is 72 MiB for a 14-qubit
+- **Streaming output.** Peak resident memory is set by the chunk size
+  and the number of workers, not by the term count, so it grows slowly
+  with the problem: measured peak resident set is 72 MiB for a 14-qubit
   decomposition yielding 90,431,488 terms (N=150), 88 MiB at 15 qubits
   (321,941,504 terms, N=200) and 122 MiB at 16 qubits
-  (1,457,121,280 terms, N=300).
+  (1,457,121,280 terms, N=300). These runs count the terms and drop
+  them; a caller slower than the workers needs more, up to a fixed
+  limit on the chunks that wait for it.
   An implementation requiring the caller to hold the dense
   $2^n \times 2^n$ operator needs 4 GiB, 16 GiB and 64 GiB
   respectively for the same three sizes.
 - **Out-of-core dense input (opt-in).** When the dense matrix itself
   does not fit in RAM, stream a raw row-major `complex128` blob (+
   JSON sidecar) or a square `.npy` through `DenseBucketedSource.from_dense_file`
-  / CLI `--operator-file` — Pass‑1 memmaps $H$, bit-routes spill tiles
-  (native when built), and the existing gather → WHT drain is unchanged.
+  / CLI `--operator-file` — Pass‑1 reads $H$ from the file, bit-routes spill
+  tiles (native when built), and the existing gather → WHT drain is unchanged.
   Decouple thin drain `chunk_size` from tall `spill_bucket_rows`. See
   [`docs/dense_out_of_core.md`](docs/dense_out_of_core.md).
 - **Exhaustive verification.** Every term is checked individually —
@@ -183,7 +185,9 @@ for x, z, coeff in parallel_decompose_arrays(
 
 **Dense on disk — out-of-core input.** When `dim×dim` itself does not
 fit, keep $H$ as raw `complex128` + JSON sidecar (or square `.npy`) and
-spill buckets (prefer a fast local `--spill-dir`; Pass‑1 is write-bound):
+spill buckets. Pass‑1 writes a full copy of $H$ to `--spill-dir`, so
+prefer a fast local volume. Add `--non-hermitian` if $H$ is not
+Hermitian:
 
 ```bash
 paulikit decompose --operator-file H.c128 --operator-meta H.c128.json \
