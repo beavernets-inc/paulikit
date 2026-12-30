@@ -2217,13 +2217,19 @@ def _index_dtype_for_dim(dim: int) -> np.dtype:
 
 
 def _parallel_worker_chunk(
-    chunk_index: int, chunk_start: int, chunk_end: int
+    chunk_index: int, chunk_start: int, chunk_end: int,
+    state: dict | None = None,
 ) -> tuple[int, NDArray[np.unsignedinteger], NDArray[np.unsignedinteger], NDArray[np.complexfloating]]:
     """Runs in a worker process (via the pool started by
     ``parallel_decompose``): computes exactly one chunk's ``(x, z,
     coefficient)`` triples - the same per-chunk body as
     ``_iter_chunked_coefficients``, factored out so it can run as an
     independent task with no generator/closure state to pickle.
+
+    ``state`` is what ``_parallel_worker_init`` stores in a worker
+    process. Worker threads get it as an argument instead, because all
+    threads share one module: with a global, a second decomposition
+    would replace the operator of the first.
 
     Returns ``(chunk_index, chunk_x_out, z_idx, chunk_coeff_out)`` -
     the index is threaded through so the main process can checkpoint
@@ -2249,7 +2255,8 @@ def _parallel_worker_chunk(
     methodology, not an arithmetic error in the Work/Span numbers it
     did compute. Reverted based on that measurement.
     """
-    state = _parallel_worker_state
+    if state is None:
+        state = _parallel_worker_state
     assert state is not None, "_parallel_worker_init must run before _parallel_worker_chunk"
 
     dim = state["dim"]
@@ -3053,9 +3060,8 @@ def parallel_decompose_arrays(
     # generator (already fixed with the identical is_fully_dense fast
     # path, see fwht_pauli_coefficients), which turned out to be
     # LEANER than the throwaway synchronous-loop test above (1.539e8 -
-    # no _parallel_worker_state global save/restore dance, no
-    # ProcessPoolExecutor-shaped state dict to build for a case that
-    # will never use it). Same (x, z, coeff) yield contract as this
+    # no ProcessPoolExecutor-shaped state dict to build for a case
+    # that will never use it). Same (x, z, coeff) yield contract as this
     # function's own, so no chunk-level transformation is needed - only
     # the checkpoint and Hermiticity-check wrapping this function's own
     # contract already does around every other branch.
@@ -3246,11 +3252,18 @@ def parallel_decompose_arrays(
         import queue as _stream_queue
         from collections import deque as _stream_deque
 
-        global _parallel_worker_state
-        saved_state = _parallel_worker_state
-        # Threads share the parent's memory, so the per-worker state
-        # the process path ships through `initargs` is simply set here
-        # and read by the same `_parallel_worker_chunk`.
+        # Threads share the parent's memory, so the state the process
+        # path ships through `initargs` is passed to each call of the
+        # same `_parallel_worker_chunk`. It belongs to this call only:
+        # several decompositions can be alive at once.
+        state = {
+            "operator_source": operator_source,
+            "active_x": active_x,
+            "dim": dim,
+            "n_qubits": n_qubits,
+            "z_indices": z_indices,
+            "atol": atol,
+        }
         #
         # Pinning, unlike an earlier version of this comment claimed:
         # `os.sched_setaffinity(0, {cpu})` operates on the CALLING
@@ -3281,353 +3294,343 @@ def parallel_decompose_arrays(
         # `next_pin_index` - there is nothing to race here.
         pin_cpus = _physical_core_representative_cpus()
 
-        _parallel_worker_init(
-            operator_source, active_x, dim, n_qubits,
-            z_indices, atol, None, None,
-        )
-        try:
-            with ThreadPoolExecutor(
-                max_workers=n_workers,
-                thread_name_prefix=_DRAIN_THREAD_PREFIX,
-            ) as pool:
-                if eager_threads:
-                    # Force all n_workers OS threads to exist now,
-                    # before any real chunk is submitted - see this
-                    # function's own docstring for why (measured
-                    # ~350-450us per-thread stagger otherwise) and why
-                    # a barrier specifically (a naive "submit
-                    # n_workers no-ops" without one under-spawns,
-                    # verified directly). A Barrier(n) call that never
-                    # collects n parties blocks forever, so an explicit
-                    # timeout turns any future mismatch between the
-                    # pool's real worker count and n_workers into a
-                    # loud BrokenBarrierError instead of a silent hang
-                    # - defensive, since n_workers is validated earlier
-                    # in this function (_resolve_n_workers,
-                    # max_in_flight's own max(1, ...) floor) and should
-                    # never actually mismatch here.
-                    _eager_barrier = threading.Barrier(n_workers)
+        with ThreadPoolExecutor(
+            max_workers=n_workers,
+            thread_name_prefix=_DRAIN_THREAD_PREFIX,
+        ) as pool:
+            if eager_threads:
+                # Force all n_workers OS threads to exist now,
+                # before any real chunk is submitted - see this
+                # function's own docstring for why (measured
+                # ~350-450us per-thread stagger otherwise) and why
+                # a barrier specifically (a naive "submit
+                # n_workers no-ops" without one under-spawns,
+                # verified directly). A Barrier(n) call that never
+                # collects n parties blocks forever, so an explicit
+                # timeout turns any future mismatch between the
+                # pool's real worker count and n_workers into a
+                # loud BrokenBarrierError instead of a silent hang
+                # - defensive, since n_workers is validated earlier
+                # in this function (_resolve_n_workers,
+                # max_in_flight's own max(1, ...) floor) and should
+                # never actually mismatch here.
+                _eager_barrier = threading.Barrier(n_workers)
 
-                    def _eager_prime() -> None:
-                        _eager_barrier.wait(timeout=30.0)
+                def _eager_prime() -> None:
+                    _eager_barrier.wait(timeout=30.0)
 
-                    _eager_futures = [
-                        pool.submit(_eager_prime) for _ in range(n_workers)
-                    ]
-                    for _f in _eager_futures:
-                        _f.result(timeout=30.0)
-
-                # Split `pending` into n_slices contiguous slices,
-                # CAPACITY-WEIGHTED by physical core, not equal-sized.
-                #
-                # Why: when n_workers does not evenly divide the
-                # physical core count, `pin_cpus[slice_index %
-                # len(pin_cpus)]` (below) necessarily pins more than
-                # one worker thread to the same core for at least one
-                # core - e.g. n_workers=5 on 4 cores pins slices 0 and
-                # 4 to the SAME core while slices 1-3 each get their
-                # own. Measured directly (paulikit-manuscript/debug/
-                # SESSION_QA.md Phase 39/40): giving every slice the
-                # SAME chunk count in that situation makes the two
-                # shared-core slices take ~1.57x as long, in every
-                # rep, not a chunk-content effect (a single-threaded,
-                # uncontended sweep of the identical chunk ranges
-                # showed only a 1.03x/noise-level difference) - a
-                # direct, mechanical consequence of two full workloads
-                # timesharing one core while neighboring cores get a
-                # dedicated one each.
-                #
-                # Fix: size each worker's slice inversely to how many
-                # workers share its assigned core (a worker alone on
-                # its core gets a full share; two workers sharing a
-                # core each get half), so the TOTAL chunk count
-                # assigned to any one physical core stays balanced
-                # even though individual worker THREAD counts per core
-                # are not. This is the naive 1/k model (k = workers
-                # sharing that core), not calibrated to the measured
-                # ~1.57x contention factor - deliberately simple and
-                # auditable; refine only if real measurement after
-                # this change shows the naive split under/over-
-                # corrects (see Phase 40's own note that 1/k assumes
-                # perfectly serialized sharing, while GIL-released
-                # kernels partially interleave, so the real optimum
-                # may sit between equal-count and a full 1/k split).
-                #
-                # n_slices is capped at len(pending) so a tiny job
-                # (fewer pending chunks than n_workers) never creates
-                # empty slices - unchanged from before.
-                n_slices = min(n_workers, len(pending))
-                if pin_cpus:
-                    _workers_per_core: dict[int, int] = {}
-                    for _w in range(n_slices):
-                        _c = pin_cpus[_w % len(pin_cpus)]
-                        _workers_per_core[_c] = _workers_per_core.get(_c, 0) + 1
-                    _capacity = [
-                        1.0 / _workers_per_core[pin_cpus[_w % len(pin_cpus)]]
-                        for _w in range(n_slices)
-                    ]
-                else:
-                    # No pinning available (non-Linux, or the physical-
-                    # core probe failed) - every slice gets equal
-                    # capacity, same as the original unweighted split.
-                    _capacity = [1.0] * n_slices
-                _total_capacity = sum(_capacity)
-                slice_sizes = [
-                    round(len(pending) * c / _total_capacity) for c in _capacity
+                _eager_futures = [
+                    pool.submit(_eager_prime) for _ in range(n_workers)
                 ]
-                # Rounding can drift the total off len(pending) by a
-                # few items - correct on the LAST slice, matching the
-                # original code's own "only the last slice may be
-                # shorter" contract.
-                slice_sizes[-1] += len(pending) - sum(slice_sizes)
+                for _f in _eager_futures:
+                    _f.result(timeout=30.0)
 
-                # Each worker's slice is a deque, not a plain list, so
-                # an idle worker can STEAL remaining work from another
-                # worker's deque once its own runs dry - see the work-
-                # stealing rationale below. `collections.deque` is
-                # documented (and empirically verified, paulikit-
-                # manuscript/debug/SESSION_QA.md Phase 42) thread-safe
-                # for concurrent `popleft()`(front)/`pop()`(back) on
-                # the SAME deque with no explicit lock: each op is a
-                # single GIL-atomic step, and the deque's own
-                # implementation keeps front/back operations from
-                # corrupting each other. Only the OWNING worker ever
-                # calls `popleft()` on its own deque; only OTHER
-                # workers (thieves) call `pop()` on it.
-                slices: list[_stream_deque] = []
-                _pos = 0
-                for _size in slice_sizes:
-                    slices.append(_stream_deque(pending[_pos:_pos + _size]))
-                    _pos += _size
+            # Split `pending` into n_slices contiguous slices,
+            # CAPACITY-WEIGHTED by physical core, not equal-sized.
+            #
+            # Why: when n_workers does not evenly divide the
+            # physical core count, `pin_cpus[slice_index %
+            # len(pin_cpus)]` (below) necessarily pins more than
+            # one worker thread to the same core for at least one
+            # core - e.g. n_workers=5 on 4 cores pins slices 0 and
+            # 4 to the SAME core while slices 1-3 each get their
+            # own. Measured directly (paulikit-manuscript/debug/
+            # SESSION_QA.md Phase 39/40): giving every slice the
+            # SAME chunk count in that situation makes the two
+            # shared-core slices take ~1.57x as long, in every
+            # rep, not a chunk-content effect (a single-threaded,
+            # uncontended sweep of the identical chunk ranges
+            # showed only a 1.03x/noise-level difference) - a
+            # direct, mechanical consequence of two full workloads
+            # timesharing one core while neighboring cores get a
+            # dedicated one each.
+            #
+            # Fix: size each worker's slice inversely to how many
+            # workers share its assigned core (a worker alone on
+            # its core gets a full share; two workers sharing a
+            # core each get half), so the TOTAL chunk count
+            # assigned to any one physical core stays balanced
+            # even though individual worker THREAD counts per core
+            # are not. This is the naive 1/k model (k = workers
+            # sharing that core), not calibrated to the measured
+            # ~1.57x contention factor - deliberately simple and
+            # auditable; refine only if real measurement after
+            # this change shows the naive split under/over-
+            # corrects (see Phase 40's own note that 1/k assumes
+            # perfectly serialized sharing, while GIL-released
+            # kernels partially interleave, so the real optimum
+            # may sit between equal-count and a full 1/k split).
+            #
+            # n_slices is capped at len(pending) so a tiny job
+            # (fewer pending chunks than n_workers) never creates
+            # empty slices - unchanged from before.
+            n_slices = min(n_workers, len(pending))
+            if pin_cpus:
+                _workers_per_core: dict[int, int] = {}
+                for _w in range(n_slices):
+                    _c = pin_cpus[_w % len(pin_cpus)]
+                    _workers_per_core[_c] = _workers_per_core.get(_c, 0) + 1
+                _capacity = [
+                    1.0 / _workers_per_core[pin_cpus[_w % len(pin_cpus)]]
+                    for _w in range(n_slices)
+                ]
+            else:
+                # No pinning available (non-Linux, or the physical-
+                # core probe failed) - every slice gets equal
+                # capacity, same as the original unweighted split.
+                _capacity = [1.0] * n_slices
+            _total_capacity = sum(_capacity)
+            slice_sizes = [
+                round(len(pending) * c / _total_capacity) for c in _capacity
+            ]
+            # Rounding can drift the total off len(pending) by a
+            # few items - correct on the LAST slice, matching the
+            # original code's own "only the last slice may be
+            # shorter" contract.
+            slice_sizes[-1] += len(pending) - sum(slice_sizes)
 
-                # Results stream back one chunk at a time as each
-                # worker finishes it, with a sentinel per finished
-                # slice so this consumer loop knows when all
-                # n_slices workers are done without polling.
-                #
-                # The queue itself is unbounded; workers bound it by
-                # checking its length before taking a chunk, to
-                # max_waiting (plus at most one chunk per worker
-                # already past the check).
-                # Without this, a caller slower than the workers
-                # (summing, writing to disk) accumulates finished
-                # chunks until the whole result is resident. Checking
-                # before taking a chunk also leaves not-yet-started
-                # chunks in the deques, where they stay stealable.
-                #
-                # The check is one qsize() call; the lock is touched
-                # only when the limit is really reached. A semaphore
-                # taken once per chunk was measured first and
-                # rejected: about 4% slower at N=150, n_workers=4.
-                #
-                # A plain bounded queue would not do: workers blocked
-                # in put() deadlock the pool's shutdown as soon as the
-                # consumer leaves early (error, or generator close).
-                #
-                # No wakeup is lost: a worker registers in `waiting`
-                # and THEN re-reads the length, while the consumer
-                # shortens the queue and THEN reads `waiting`, so at
-                # least one of the two sees the other.
-                results_q: _stream_queue.SimpleQueue = _stream_queue.SimpleQueue()
-                _SLICE_DONE = object()
+            # Each worker's slice is a deque, not a plain list, so
+            # an idle worker can STEAL remaining work from another
+            # worker's deque once its own runs dry - see the work-
+            # stealing rationale below. `collections.deque` is
+            # documented (and empirically verified, paulikit-
+            # manuscript/debug/SESSION_QA.md Phase 42) thread-safe
+            # for concurrent `popleft()`(front)/`pop()`(back) on
+            # the SAME deque with no explicit lock: each op is a
+            # single GIL-atomic step, and the deque's own
+            # implementation keeps front/back operations from
+            # corrupting each other. Only the OWNING worker ever
+            # calls `popleft()` on its own deque; only OTHER
+            # workers (thieves) call `pop()` on it.
+            slices: list[_stream_deque] = []
+            _pos = 0
+            for _size in slice_sizes:
+                slices.append(_stream_deque(pending[_pos:_pos + _size]))
+                _pos += _size
 
-                # Why 16 per worker and not the process path's 2: a
-                # low limit makes workers sleep and wake too often
-                # when the caller is the slower side. Extra cycles
-                # against no limit at N=150, n_workers=4, summing
-                # caller: 8 waiting +2.4%, 16 +1.7%, 32 +1.0%,
-                # 64 -0.1%, 128 -0.5%.
-                #
-                # Large chunks get a lower limit, down to the process
-                # path's 2 per worker, so that the waiting results stay
-                # near _MAX_WAITING_BYTES. The size is the worst case,
-                # every coefficient of a chunk kept.
-                chunk_bytes = chunk_size * dim * (16 + 2 * 8)
-                max_waiting = min(
-                    16 * n_workers,
-                    max(2 * n_workers, _MAX_WAITING_BYTES // chunk_bytes),
+            # Results stream back one chunk at a time as each
+            # worker finishes it, with a sentinel per finished
+            # slice so this consumer loop knows when all
+            # n_slices workers are done without polling.
+            #
+            # The queue itself is unbounded; workers bound it by
+            # checking its length before taking a chunk, to
+            # max_waiting (plus at most one chunk per worker
+            # already past the check).
+            # Without this, a caller slower than the workers
+            # (summing, writing to disk) accumulates finished
+            # chunks until the whole result is resident. Checking
+            # before taking a chunk also leaves not-yet-started
+            # chunks in the deques, where they stay stealable.
+            #
+            # The check is one qsize() call; the lock is touched
+            # only when the limit is really reached. A semaphore
+            # taken once per chunk was measured first and
+            # rejected: about 4% slower at N=150, n_workers=4.
+            #
+            # A plain bounded queue would not do: workers blocked
+            # in put() deadlock the pool's shutdown as soon as the
+            # consumer leaves early (error, or generator close).
+            #
+            # No wakeup is lost: a worker registers in `waiting`
+            # and THEN re-reads the length, while the consumer
+            # shortens the queue and THEN reads `waiting`, so at
+            # least one of the two sees the other.
+            results_q: _stream_queue.SimpleQueue = _stream_queue.SimpleQueue()
+            _SLICE_DONE = object()
+
+            # Why 16 per worker and not the process path's 2: a
+            # low limit makes workers sleep and wake too often
+            # when the caller is the slower side. Extra cycles
+            # against no limit at N=150, n_workers=4, summing
+            # caller: 8 waiting +2.4%, 16 +1.7%, 32 +1.0%,
+            # 64 -0.1%, 128 -0.5%.
+            #
+            # Large chunks get a lower limit, down to the process
+            # path's 2 per worker, so that the waiting results stay
+            # near _MAX_WAITING_BYTES. The size is the worst case,
+            # every coefficient of a chunk kept.
+            chunk_bytes = chunk_size * dim * (16 + 2 * 8)
+            max_waiting = min(
+                16 * n_workers,
+                max(2 * n_workers, _MAX_WAITING_BYTES // chunk_bytes),
+            )
+            resume_below = max_waiting // 2
+            room = threading.Condition()
+            waiting = 0
+            # Set when the caller leaves the loop below early or a
+            # worker fails. Workers read it before each chunk.
+            stopping = False
+
+            def _nobody_can_read() -> bool:
+                """Whether the interpreter is exiting and no thread
+                is left that could take the waiting chunks.
+
+                At exit, Python joins the pool's threads while the
+                caller's variables still exist, so a generator that
+                was not finished is not closed first. Another
+                non-daemon thread may still read it, or be about
+                to; Python waits for such threads too. Daemon
+                threads do not count, Python kills them at exit.
+
+                The flag is a private name, but nothing public
+                tells this in time: on Python 3.12 the main thread
+                is still "alive" here.
+                """
+                if not getattr(_futures_thread, "_shutdown", False):
+                    return False
+                return not any(
+                    t is not threading.main_thread()
+                    and not t.daemon
+                    and not t.name.startswith(_DRAIN_THREAD_PREFIX)
+                    for t in threading.enumerate()
                 )
-                resume_below = max_waiting // 2
-                room = threading.Condition()
-                waiting = 0
-                # Set when the caller leaves the loop below early or a
-                # worker fails. Workers read it before each chunk.
-                stopping = False
 
-                def _nobody_can_read() -> bool:
-                    """Whether the interpreter is exiting and no thread
-                    is left that could take the waiting chunks.
-
-                    At exit, Python joins the pool's threads while the
-                    caller's variables still exist, so a generator that
-                    was not finished is not closed first. Another
-                    non-daemon thread may still read it, or be about
-                    to; Python waits for such threads too. Daemon
-                    threads do not count, Python kills them at exit.
-
-                    The flag is a private name, but nothing public
-                    tells this in time: on Python 3.12 the main thread
-                    is still "alive" here.
-                    """
-                    if not getattr(_futures_thread, "_shutdown", False):
-                        return False
-                    return not any(
-                        t is not threading.main_thread()
-                        and not t.daemon
-                        and not t.name.startswith(_DRAIN_THREAD_PREFIX)
-                        for t in threading.enumerate()
-                    )
-
-                def _wait_for_room() -> None:
-                    nonlocal waiting, stopping
-                    with room:
-                        waiting += 1
-                        try:
-                            while (
-                                not stopping
-                                and results_q.qsize() >= resume_below
-                            ):
-                                # The timeout is only for the check
-                                # below; room is announced by notify.
-                                if room.wait(0.5):
-                                    continue
-                                if _nobody_can_read():
-                                    stopping = True
-                                    room.notify_all()
-                        finally:
-                            waiting -= 1
-
-                def _stop_workers() -> None:
-                    nonlocal stopping
-                    with room:
-                        stopping = True
-                        room.notify_all()
-
-                def _steal(my_index: int):
-                    """Take one item from whichever OTHER worker's
-                    deque currently holds the most work, trying the
-                    next-fullest candidate if a race empties the
-                    chosen one first (no lock: a lost race is just an
-                    `IndexError`, not a correctness problem - each
-                    individual `pop()`/`popleft()` is already atomic).
-                    Fullest-victim, not Cilk's classic random-victim:
-                    measured directly (SESSION_QA.md Phase 42, Monte
-                    Carlo, 100k trials/config) that at this workload's
-                    real worker-count range (4-16; oversubscription
-                    beyond physical-core-count already measured worse
-                    elsewhere in this investigation), fullest-victim
-                    finds real work in exactly one lookup with 100%
-                    success whenever any exists, while random-victim's
-                    success rate degrades sharply (as low as ~79% in
-                    one tested config) exactly when most workers are
-                    already drained - the tail-of-run scenario this
-                    mechanism exists to fix. The O(n_slices) length
-                    scan this requires is real but negligible at this
-                    scale (measured ~1-2us at n_slices=4-16, ~0.0002%
-                    of one chunk's own ~700us cost) - Cilk's own
-                    justification for random selection (avoiding that
-                    scan) targets a scale of dozens-to-thousands of
-                    workers this single-machine, physical-core-bound
-                    design never reaches.
-                    Returns the stolen `(chunk_index, chunk_start,
-                    chunk_end)` tuple, or `None` if every other deque
-                    is confirmed empty.
-                    """
-                    victims = sorted(
-                        (j for j in range(len(slices)) if j != my_index),
-                        key=lambda j: -len(slices[j]),
-                    )
-                    for victim in victims:
-                        try:
-                            return slices[victim].pop()
-                        except IndexError:
-                            continue
-                    return None
-
-                def _run_slice(slice_index: int, my_slice) -> None:
+            def _wait_for_room() -> None:
+                nonlocal waiting, stopping
+                with room:
+                    waiting += 1
                     try:
-                        if pin_cpus:
-                            _pin_current_process_to_cpu(
-                                pin_cpus[slice_index % len(pin_cpus)]
-                            )
-                        while True:
-                            if results_q.qsize() >= max_waiting:
-                                _wait_for_room()
-                            if stopping:
-                                break
-                            try:
-                                item = my_slice.popleft()
-                            except IndexError:
-                                item = _steal(slice_index)
-                            if item is None:
-                                break
-                            results_q.put(_parallel_worker_chunk(*item))
-                    except BaseException:
-                        # Reported by future.result() below. Stop the
-                        # other workers instead of finishing a run
-                        # whose result is already incomplete.
-                        _stop_workers()
-                        raise
-                    finally:
-                        # Always sent: without it a failed worker
-                        # leaves the consumer waiting forever.
-                        results_q.put(_SLICE_DONE)
-
-                try:
-                    # Inside the try: if one submit fails, the workers
-                    # already running must be stopped as well.
-                    slice_futures = [
-                        pool.submit(_run_slice, i, s)
-                        for i, s in enumerate(slices)
-                    ]
-
-                    done_slices = 0
-                    while done_slices < len(slices):
-                        item = results_q.get()
-                        if item is _SLICE_DONE:
-                            done_slices += 1
-                            continue
-                        if waiting and results_q.qsize() < resume_below:
-                            with room:
+                        while (
+                            not stopping
+                            and results_q.qsize() >= resume_below
+                        ):
+                            # The timeout is only for the check
+                            # below; room is announced by notify.
+                            if room.wait(0.5):
+                                continue
+                            if _nobody_can_read():
+                                stopping = True
                                 room.notify_all()
-                        chunk_index, chunk_x_out, z_idx, chunk_coeff_out = item
+                    finally:
+                        waiting -= 1
 
-                        chunk_sink.write_parallel_chunk(
-                            completed_indices,
-                            chunk_index, chunk_x_out, z_idx,
-                            chunk_coeff_out, idx_dtype,
+            def _stop_workers() -> None:
+                nonlocal stopping
+                with room:
+                    stopping = True
+                    room.notify_all()
+
+            def _steal(my_index: int):
+                """Take one item from whichever OTHER worker's
+                deque currently holds the most work, trying the
+                next-fullest candidate if a race empties the
+                chosen one first (no lock: a lost race is just an
+                `IndexError`, not a correctness problem - each
+                individual `pop()`/`popleft()` is already atomic).
+                Fullest-victim, not Cilk's classic random-victim:
+                measured directly (SESSION_QA.md Phase 42, Monte
+                Carlo, 100k trials/config) that at this workload's
+                real worker-count range (4-16; oversubscription
+                beyond physical-core-count already measured worse
+                elsewhere in this investigation), fullest-victim
+                finds real work in exactly one lookup with 100%
+                success whenever any exists, while random-victim's
+                success rate degrades sharply (as low as ~79% in
+                one tested config) exactly when most workers are
+                already drained - the tail-of-run scenario this
+                mechanism exists to fix. The O(n_slices) length
+                scan this requires is real but negligible at this
+                scale (measured ~1-2us at n_slices=4-16, ~0.0002%
+                of one chunk's own ~700us cost) - Cilk's own
+                justification for random selection (avoiding that
+                scan) targets a scale of dozens-to-thousands of
+                workers this single-machine, physical-core-bound
+                design never reaches.
+                Returns the stolen `(chunk_index, chunk_start,
+                chunk_end)` tuple, or `None` if every other deque
+                is confirmed empty.
+                """
+                victims = sorted(
+                    (j for j in range(len(slices)) if j != my_index),
+                    key=lambda j: -len(slices[j]),
+                )
+                for victim in victims:
+                    try:
+                        return slices[victim].pop()
+                    except IndexError:
+                        continue
+                return None
+
+            def _run_slice(slice_index: int, my_slice) -> None:
+                try:
+                    if pin_cpus:
+                        _pin_current_process_to_cpu(
+                            pin_cpus[slice_index % len(pin_cpus)]
                         )
-
-                        if assume_hermitian:
-                            _check_hermitian_violation(
-                                chunk_coeff_out, atol, chunk_x_out,
-                                z_idx, n_qubits
-                            )
-                        yield chunk_x_out, z_idx, chunk_coeff_out
-                finally:
-                    # Normal end, error, or generator close: let every
-                    # worker leave before the pool joins them.
+                    while True:
+                        if results_q.qsize() >= max_waiting:
+                            _wait_for_room()
+                        if stopping:
+                            break
+                        try:
+                            item = my_slice.popleft()
+                        except IndexError:
+                            item = _steal(slice_index)
+                        if item is None:
+                            break
+                        results_q.put(_parallel_worker_chunk(*item, state))
+                except BaseException:
+                    # Reported by future.result() below. Stop the
+                    # other workers instead of finishing a run
+                    # whose result is already incomplete.
                     _stop_workers()
+                    raise
+                finally:
+                    # Always sent: without it a failed worker
+                    # leaves the consumer waiting forever.
+                    results_q.put(_SLICE_DONE)
 
-                # Propagate any exception raised inside a worker's
-                # slice (e.g. a genuine non-Hermitian input the
-                # per-chunk check above did not already catch and
-                # raise first, or an unexpected kernel error) - same
-                # contract as the dynamic path's future.result() call,
-                # which would have raised at the point of iteration.
-                for _f in slice_futures:
-                    _f.result()
-                # Chunks are left only if the workers stopped early.
-                if any(slices):
-                    raise RuntimeError(
-                        "the decomposition was stopped because the "
-                        "interpreter is exiting; the result is incomplete"
+            try:
+                # Inside the try: if one submit fails, the workers
+                # already running must be stopped as well.
+                slice_futures = [
+                    pool.submit(_run_slice, i, s)
+                    for i, s in enumerate(slices)
+                ]
+
+                done_slices = 0
+                while done_slices < len(slices):
+                    item = results_q.get()
+                    if item is _SLICE_DONE:
+                        done_slices += 1
+                        continue
+                    if waiting and results_q.qsize() < resume_below:
+                        with room:
+                            room.notify_all()
+                    chunk_index, chunk_x_out, z_idx, chunk_coeff_out = item
+
+                    chunk_sink.write_parallel_chunk(
+                        completed_indices,
+                        chunk_index, chunk_x_out, z_idx,
+                        chunk_coeff_out, idx_dtype,
                     )
-        finally:
-            # Restore rather than clear: a worker PROCESS legitimately
-            # holds state here, and this function can be called from
-            # inside one.
-            _parallel_worker_state = saved_state
+
+                    if assume_hermitian:
+                        _check_hermitian_violation(
+                            chunk_coeff_out, atol, chunk_x_out,
+                            z_idx, n_qubits
+                        )
+                    yield chunk_x_out, z_idx, chunk_coeff_out
+            finally:
+                # Normal end, error, or generator close: let every
+                # worker leave before the pool joins them.
+                _stop_workers()
+
+            # Propagate any exception raised inside a worker's
+            # slice (e.g. a genuine non-Hermitian input the
+            # per-chunk check above did not already catch and
+            # raise first, or an unexpected kernel error) - same
+            # contract as the dynamic path's future.result() call,
+            # which would have raised at the point of iteration.
+            for _f in slice_futures:
+                _f.result()
+            # Chunks are left only if the workers stopped early.
+            if any(slices):
+                raise RuntimeError(
+                    "the decomposition was stopped because the "
+                    "interpreter is exiting; the result is incomplete"
+                )
         return
 
     pin_cpus = _physical_core_representative_cpus()

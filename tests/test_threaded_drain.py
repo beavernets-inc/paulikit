@@ -15,6 +15,8 @@ Those forks can trip CPython 3.12+'s multi-threaded-fork
 that warning is filtered in ``pyproject.toml``, not ignored ad hoc here.
 """
 
+import threading
+
 import numpy as np
 import pytest
 
@@ -135,16 +137,66 @@ def test_thread_preserves_hermiticity_check():
         ))
 
 
-def test_thread_leaves_worker_state_restored():
-    """The threaded path sets the module-level worker state that the
-    process path normally populates per worker. It must restore it, or
-    a later call from inside a worker process would see foreign
-    state."""
+def test_thread_does_not_touch_the_process_worker_state():
+    """The module-level worker state belongs to worker processes. The
+    threaded path can run inside one and must leave it alone."""
     import paulikit.algorithms.fwht as fwht_module
 
     before = fwht_module._parallel_worker_state
     _collect(_operator(10), chunk_size=2, atol=1e-9, executor="thread")
     assert fwht_module._parallel_worker_state is before
+
+
+def _dense_coefficients(chunks, dim):
+    out = np.zeros((dim, dim), dtype=complex)
+    for x, z, coeff in chunks:
+        out[x.astype(int), z.astype(int)] = coeff
+    return out
+
+
+@pytest.mark.parametrize("how", ["inside", "alternating", "two threads"])
+def test_two_threaded_decompositions_at_once_stay_separate(how):
+    """Each one must use its own operator to the end. More chunks than
+    the limit on waiting ones, so that both are really unfinished while
+    the other runs."""
+    dim = 512
+    rng = np.random.default_rng(3)
+    first, second = (rng.standard_normal((dim, dim)) for _ in range(2))
+
+    def start(operator, n_workers=2):
+        return parallel_decompose_arrays(
+            operator, chunk_size=2, n_workers=n_workers, executor="thread",
+            assume_hermitian=False,
+        )
+
+    got = [[], []]
+    if how == "inside":
+        outer, inner = start(first), start(second)
+        got[0].append(next(outer))
+        got[1].append(next(inner))
+        got[0].extend(outer)
+        got[1].extend(inner)
+    elif how == "alternating":
+        for a, b in zip(start(first), start(second)):
+            got[0].append(a)
+            got[1].append(b)
+    else:
+        threads = [
+            threading.Thread(target=lambda op, out: out.extend(start(op)),
+                             args=pair)
+            for pair in zip((first, second), got)
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+    for operator, chunks in zip((first, second), got):
+        np.testing.assert_allclose(
+            _dense_coefficients(chunks, dim),
+            _dense_coefficients(start(operator, n_workers=1), dim),
+            atol=1e-12,
+        )
 
 
 @pytest.mark.parametrize("n_workers", [1, 2, 5, 8])
