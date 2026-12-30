@@ -5,8 +5,7 @@ name: ci
 #   approve    waits for a reviewer to approve the `ci` environment;
 #              pull requests only
 #   test       pytest on Python 3.10-3.13 Linux x86_64, plus Linux
-#              ARM64, macOS (Apple silicon and Intel) and Windows on
-#              3.12
+#              ARM64, macOS (Intel) and Windows on 3.12
 #   sanitize   the native extension built with AddressSanitizer and
 #              UndefinedBehaviorSanitizer, non-slow suite on 3.12
 #   ci-result  always runs; passes only if every needed job passed or
@@ -22,8 +21,8 @@ name: ci
 # is not the one the matrix expects.
 #
 # The platforms that run only weekly (distribution containers, musl,
-# FreeBSD, big-endian s390x, Python 3.14, oldest dependencies) are in
-# extended.yml and are not required for merging.
+# FreeBSD, big-endian s390x, Python 3.14, oldest dependencies, macOS on
+# Apple silicon) are in extended.yml and are not required for merging.
 #
 # Every third-party action is pinned to a full commit SHA with its
 # version in a comment, so a moved or compromised tag cannot change
@@ -83,15 +82,15 @@ jobs:
           # Windows test the degraded-but-correct paths. Windows
           # also has no oneTBB here and builds no native code, so
           # the pure-Python fallback is tested on a real platform.
-          - os: macos-latest
+          #
+          # macOS is tested on Intel here and on Apple silicon in
+          # extended.yml: jobs for GitHub's arm64 macOS runners can
+          # wait in the queue for lack of capacity, and ci-result
+          # waits with them.
+          - os: macos-26-intel
             python-version: "3.12"
             native: enabled
             expect: BUILT
-          # macos-15-intel omitted: on 2026-12-25 brew install tbb
-          # sat in_progress for more than an hour (same cell was two
-          # minutes on 7 December). Re-add when the runner is usable.
-          # Apple silicon still covers macOS; x86_64 dispatch is
-          # still tested on Linux.
           - os: ubuntu-24.04-arm
             python-version: "3.12"
             native: enabled
@@ -120,9 +119,10 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libtbb-dev
 
-      - name: Install oneTBB (macOS)
-        if: runner.os == 'macOS'
-        run: brew install tbb
+      # No oneTBB on macOS here. Homebrew has no bottle of it for
+      # Intel, and building it from source hung this job for more than
+      # an hour on 2026-12-25. Only the optional parallel label fill
+      # needs it; extended.yml builds that on Apple silicon.
 
       - name: Install build dependencies
         # Installed first and separately so the editable install can
