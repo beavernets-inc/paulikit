@@ -10,7 +10,8 @@ Spill geometry (``spill_bucket_rows``) may be taller than the drain
 tile (``chunk_size``). Spilled Pass-1 requires power-of-two
 ``spill_bucket_rows`` (and therefore ``chunk_size``) and bit-routes
 ``q = p ⊕ (x_lo + r)`` via ``pass1_scatter_native`` when built.
-File-backed construction memmaps ``H`` so each cell is read once;
+File-backed construction memmaps ``H`` if it fits in the page cache and
+otherwise reads it in blocks (see ``_fits_in_page_cache``);
 ``gather_chunk`` reads thin drain slices so drain peak tracks
 ``chunk_size``.
 """
@@ -446,7 +447,8 @@ class DenseBucketedSource:
             Optional for ``.npy`` (may carry ``sha256``).
         spill_dir :
             Directory for Pass-1 bucket files (default: ``PATH.buckets``).
-            Prefer a fast local volume (Pass-1 is write-bound there).
+            Prefer a fast local volume (Pass-1 writes a full copy of
+            the operator there).
         max_resident_buckets :
             LRU size for cached drain slices (default 2).
 

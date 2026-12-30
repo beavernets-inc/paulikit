@@ -20,7 +20,7 @@ src/paulikit/
                             XOR gather, sparse nnz scatter).
         dense_input.py       On-disk dense layouts A/B: validate raw
                             `complex128` + sidecar JSON or `.npy`.
-        dense_bucketed.py    Opt-in spilled x-buckets, memmap Pass‑1,
+        dense_bucketed.py    Opt-in spilled x-buckets, file Pass‑1,
                             and `from_dense_file` for out-of-core dense
                             input (see dense_out_of_core.md).
     testing/

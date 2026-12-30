@@ -215,7 +215,7 @@ set is huge, so active $x$-rows are further split into independent
 threshold pipeline and emits survivors before the next chunk begins.
 Because chunks do not share mutable state, they can also run
 concurrently (thread or process drain). Peak resident memory is then
-set by the live chunk, not by the total term count — which is why a
+set by the live chunks, not by the total term count — which is why a
 14–16 qubit sparse decomposition stays in tens of MiB while a dense
 $2^n \times 2^n$ operator of the same size does not fit. Measured
 RSS figures and the measurement protocol live in the companion

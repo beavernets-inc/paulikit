@@ -372,8 +372,8 @@ before relying on it.
 ### Reaching sizes a dense implementation cannot
 
 The streaming design's real payoff is not the constant factor. Peak
-resident memory stays roughly flat as the problem grows, because only
-one chunk is live at a time:
+resident memory grows slowly with the problem, because only a limited
+number of chunks is live at a time:
 
 | N | qubits | terms | peak RSS |
 |---|---|---|---|
@@ -383,6 +383,14 @@ one chunk is live at a time:
 
 (`paulikit decompose --n-oscillators N --chunk-size 2 --parallel
 --executor thread`, peak resident set of the whole process.)
+
+With `executor="thread"` the live chunks are the one each worker is
+computing and the finished ones that wait for your loop. The command
+above only counts terms, so almost none wait. If your loop is slower than
+the workers, up to 16 finished chunks per worker wait, and then the
+workers pause. For large chunks the number is lower, down to 2 per
+worker, with a target of 256 MiB in total. If you leave the loop early,
+the workers stop after the chunk they are computing.
 
 An implementation that requires the caller to hold the dense
 $2^n \times 2^n$ operator needs 4 GiB at 14 qubits, 16 GiB at 15 and
@@ -448,7 +456,7 @@ collecting a full label dict.
 
 This walkthrough builds a **layout A** dense input (raw row-major
 `complex128` + JSON sidecar), runs an out-of-core decomposition that
-**spills input buckets** to disk (memmap Pass‑1 + bit-indexed fill when
+**spills input buckets** to disk (Pass‑1, with a bit-indexed fill when
 the native extension is built), optionally **writes Pauli results** as
 PKCP frames, and reads those frames back. Prefer a **fast local volume**
 for spill and PKCP paths (USB enclosures and network FS often dominate
@@ -518,7 +526,9 @@ multiple of $C$. Prefer a small drain tile (e.g. 2) with a larger $R$
 (e.g. 256–1024) so drain stays thin while Pass‑1 writes fewer tall
 spill files. Prefer `max_resident_buckets=1` or `2` so drain peak
 tracks a thin slice, not a tall spill tile. Put `--spill-dir` on a
-fast local volume — after the C fill, Pass‑1 is write-bound there.
+fast local volume: Pass‑1 writes a full copy of $H$ there. If $H$ is
+larger than memory, use $R \ge 256$, and 4096 if memory allows; see
+{ref}`dense-larger-than-memory`.
 
 ### Step 3 — Decompose from disk (library)
 
@@ -600,8 +610,9 @@ oscillator Hamiltonian. `--write-chunks` is the **result** archive;
   in one process; measure drain in a fresh process if you care about
   peak RSS.
 - **`assume_hermitian=True` (default)** on a non-Hermitian file raises
-  on imaginary diagonal / identity-term mass — pass `False` or write a
-  Hermitian blob.
+  `ValueError` at the first coefficient with a non-negligible imaginary
+  part. If the matrix is meant to be non-Hermitian, pass `False`, or
+  `--non-hermitian` on the command line.
 - **`chunk_size=2` at large $n$:** fine for drain (and for resident
   dense/sparse in [§7](#fastest-paths)). On disk, pair it with a
   **larger** power-of-two `spill_bucket_rows` and a fast `--spill-dir`
@@ -627,8 +638,7 @@ but differ in how $H$ is supplied:
   at a file.
 - **Disk OOC** keeps $H$ on disk. Decouple **drain** `chunk_size`
   (thin WHT tiles) from **`spill_bucket_rows`** (Pass‑1 tile height;
-  power of two and a multiple of `chunk_size`). Memmap Pass‑1 reads
-  each cell of $H$ once.
+  power of two and a multiple of `chunk_size`).
 - Do **not** set spill height to 2 just because drain uses 2 — that
   makes many tiny spill files and worsens Pass‑1 write cost.
 

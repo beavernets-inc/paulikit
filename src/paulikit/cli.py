@@ -797,8 +797,8 @@ def build_parser():
         "--spill-dir", type=str, default=None, metavar="DIR",
         help="With --operator-file, directory for Pass-1 bucket spill "
              "files. Default: PATH.buckets next to the operator file. "
-             "Prefer a fast local SSD — Pass-1 is write-bound on the "
-             "spill volume (avoid HDD/network FS).",
+             "Prefer a fast local SSD — Pass-1 writes a full copy of the "
+             "operator there (avoid HDD/network FS).",
     )
     decompose_parser.add_argument(
         "--non-hermitian", action="store_true",
@@ -818,8 +818,9 @@ def build_parser():
         help="With --operator-file, Pass-1 spill tile height. Must be a "
              "power of two and a multiple of --chunk-size (default: same "
              "as --chunk-size). Use a larger R with a small power-of-two "
-             "--chunk-size (e.g. 2) so Pass-1 re-reads H fewer times while "
-             "drain keeps thin WHT tiles.",
+             "--chunk-size (e.g. 2) so Pass-1 uses fewer, larger files "
+             "while drain keeps thin WHT tiles. For a file larger than "
+             "memory use at least 256.",
     )
     decompose_parser.add_argument(
         "--atol", type=float, default=1e-10, metavar="ATOL",

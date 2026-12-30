@@ -83,6 +83,13 @@ of real-symmetric coupled-oscillator Hamiltonians):
 - `assume_hermitian=False`: makes no such assumption, returns complex
   coefficients as-is, and works correctly for arbitrary operators.
 
+`fwht_pauli_terms_iter`, `parallel_decompose` and
+`parallel_decompose_arrays` take the same parameter. They check each
+chunk as it is computed, so the error can come after earlier chunks have
+been yielded. On the command line,
+`paulikit decompose --operator-file` takes `--non-hermitian`; see
+{doc}`dense_out_of_core`.
+
 ## Worked example: a non-Hermitian effective Hamiltonian
 
 Consider a single-qubit open-system effective Hamiltonian
