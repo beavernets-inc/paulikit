@@ -9,6 +9,18 @@ versions; see the README's Status section.
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-30
+
+All users should update. Every earlier version can give wrong terms,
+without an error, in two cases: two threaded decompositions at once in
+one process, and a checkpoint that is resumed after an interrupted write
+or with another `chunk_size`. A single decomposition without a
+checkpoint is not affected. See *Fixed* below.
+
+Resuming a checkpoint can now raise `ValueError` where earlier versions
+went on: with another `chunk_size` or `atol`, without its progress file,
+or after a switch between the sequential and the parallel functions.
+
 ### Added
 
 - **CLI: `--non-hermitian`** for `decompose --operator-file` accepts a
@@ -307,7 +319,8 @@ uploaded artifacts.
 - CPU pinning and topology detection are Linux-only, with a documented
   fallback elsewhere; the non-Linux paths are not exercised in CI.
 
-[Unreleased]: https://codeberg.org/beavernets/paulikit/compare/v0.2.0...HEAD
+[Unreleased]: https://codeberg.org/beavernets/paulikit/compare/v0.3.0...HEAD
+[0.3.0]: https://codeberg.org/beavernets/paulikit/releases/tag/v0.3.0
 [0.2.0]: https://codeberg.org/beavernets/paulikit/releases/tag/v0.2.0
 [0.1.4]: https://codeberg.org/beavernets/paulikit/releases/tag/v0.1.4
 [0.1.3]: https://codeberg.org/beavernets/paulikit/releases/tag/v0.1.3
