@@ -2752,6 +2752,10 @@ def parallel_decompose(
 # with 4 workers.
 _MAX_WAITING_BYTES = 256 * 2**20
 
+# Name of the threaded drain's workers. They look for it when the
+# interpreter exits, to tell each other from threads that may read.
+_DRAIN_THREAD_PREFIX = "paulikit-drain"
+
 
 def parallel_decompose_arrays(
     operator: NDArray[np.complexfloating] | NDArray[np.floating] | None = None,
@@ -2798,7 +2802,9 @@ def parallel_decompose_arrays(
         With ``executor="thread"``, a caller slower than the workers
         makes them pause once 16 finished chunks per worker wait
         (fewer for large chunks, down to 2). Closing the generator
-        stops the workers after the chunk they are computing.
+        stops the workers after the chunk they are computing. So does
+        the end of the program, unless another non-daemon thread is
+        still running that could read the rest.
 
     Raises:
         ValueError: If ``assume_hermitian=True`` and any coefficient
@@ -2808,6 +2814,9 @@ def parallel_decompose_arrays(
             ``fwht_pauli_terms_iter`` documents. Coefficients are kept
             ``complex128`` across the process boundary precisely so
             this check remains possible.
+        RuntimeError: With ``executor="thread"``, if the generator is
+            continued after its workers were stopped because the
+            interpreter is exiting. The result is incomplete then.
 
     ``assume_dense`` (default ``False``): skips the ``np.nonzero``
     sparsity-DETECTION scan entirely when ``True`` (and ``operator``
@@ -3233,6 +3242,7 @@ def parallel_decompose_arrays(
         # same atol, same checkpoint format, same streamed/memory-
         # bounded yield contract (results still flow out one chunk at
         # a time, not collected then returned).
+        import concurrent.futures.thread as _futures_thread
         import queue as _stream_queue
         from collections import deque as _stream_deque
 
@@ -3276,7 +3286,10 @@ def parallel_decompose_arrays(
             z_indices, atol, None, None,
         )
         try:
-            with ThreadPoolExecutor(max_workers=n_workers) as pool:
+            with ThreadPoolExecutor(
+                max_workers=n_workers,
+                thread_name_prefix=_DRAIN_THREAD_PREFIX,
+            ) as pool:
                 if eager_threads:
                     # Force all n_workers OS threads to exist now,
                     # before any real chunk is submitted - see this
@@ -3441,8 +3454,32 @@ def parallel_decompose_arrays(
                 # worker fails. Workers read it before each chunk.
                 stopping = False
 
+                def _nobody_can_read() -> bool:
+                    """Whether the interpreter is exiting and no thread
+                    is left that could take the waiting chunks.
+
+                    At exit, Python joins the pool's threads while the
+                    caller's variables still exist, so a generator that
+                    was not finished is not closed first. Another
+                    non-daemon thread may still read it, or be about
+                    to; Python waits for such threads too. Daemon
+                    threads do not count, Python kills them at exit.
+
+                    The flag is a private name, but nothing public
+                    tells this in time: on Python 3.12 the main thread
+                    is still "alive" here.
+                    """
+                    if not getattr(_futures_thread, "_shutdown", False):
+                        return False
+                    return not any(
+                        t is not threading.main_thread()
+                        and not t.daemon
+                        and not t.name.startswith(_DRAIN_THREAD_PREFIX)
+                        for t in threading.enumerate()
+                    )
+
                 def _wait_for_room() -> None:
-                    nonlocal waiting
+                    nonlocal waiting, stopping
                     with room:
                         waiting += 1
                         try:
@@ -3450,7 +3487,13 @@ def parallel_decompose_arrays(
                                 not stopping
                                 and results_q.qsize() >= resume_below
                             ):
-                                room.wait()
+                                # The timeout is only for the check
+                                # below; room is announced by notify.
+                                if room.wait(0.5):
+                                    continue
+                                if _nobody_can_read():
+                                    stopping = True
+                                    room.notify_all()
                         finally:
                             waiting -= 1
 
@@ -3530,12 +3573,14 @@ def parallel_decompose_arrays(
                         # leaves the consumer waiting forever.
                         results_q.put(_SLICE_DONE)
 
-                slice_futures = [
-                    pool.submit(_run_slice, i, s)
-                    for i, s in enumerate(slices)
-                ]
-
                 try:
+                    # Inside the try: if one submit fails, the workers
+                    # already running must be stopped as well.
+                    slice_futures = [
+                        pool.submit(_run_slice, i, s)
+                        for i, s in enumerate(slices)
+                    ]
+
                     done_slices = 0
                     while done_slices < len(slices):
                         item = results_q.get()
@@ -3572,6 +3617,12 @@ def parallel_decompose_arrays(
                 # which would have raised at the point of iteration.
                 for _f in slice_futures:
                     _f.result()
+                # Chunks are left only if the workers stopped early.
+                if any(slices):
+                    raise RuntimeError(
+                        "the decomposition was stopped because the "
+                        "interpreter is exiting; the result is incomplete"
+                    )
         finally:
             # Restore rather than clear: a worker PROCESS legitimately
             # holds state here, and this function can be called from

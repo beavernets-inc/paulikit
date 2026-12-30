@@ -38,6 +38,8 @@ versions; see the README's Status section.
   worker; large chunks have a lower limit, down to `2 * n_workers`.
   Before, a caller slower than the workers let the whole result
   accumulate in memory.
+  If the program ends while chunks wait, the workers stop; a generator
+  that is continued after that raises `RuntimeError`.
 
 ## [0.2.0] - 2026-11-06
 
