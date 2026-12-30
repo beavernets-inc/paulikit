@@ -7,6 +7,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <stdlib.h>
 #include <unistd.h>
 
 #ifdef _OPENMP
@@ -70,6 +71,110 @@ void paulikit_pass1_fill_bucket_from_operator(
         operator_data, dim, /*p_start=*/0, /*n_p=*/dim,
         x_lo, height, bucket_data
     );
+}
+
+/* Read exactly n bytes at off. Returns 0, or an errno value. */
+static int pread_full(int fd, char *buf, size_t n, off_t off) {
+    while (n > 0) {
+        const ssize_t got = pread(fd, buf, n, off);
+        if (got < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return errno;
+        }
+        if (got == 0) {
+            return EIO;
+        }
+        buf += got;
+        off += (off_t)got;
+        n -= (size_t)got;
+    }
+    return 0;
+}
+
+int paulikit_pass1_concurrent_reads(void) {
+#ifdef _OPENMP
+    return 1;
+#else
+    return 0;
+#endif
+}
+
+int paulikit_pass1_fill_bucket_from_fd(
+    int fd,
+    int64_t data_offset,
+    int64_t dim,
+    int64_t x_lo,
+    int64_t height,
+    int n_threads,
+    double *bucket_data
+) {
+    if (fd < 0 || data_offset < 0 || dim < 1 || height < 1 || x_lo < 0
+        || bucket_data == NULL || (dim & (dim - 1)) != 0
+        || (height & (height - 1)) != 0
+        || x_lo % height != 0 || x_lo + height > dim) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (n_threads < 1) {
+        n_threads = 1;
+    }
+
+    const size_t nbytes = (size_t)height * 16;
+    int failed = 0;  /* first errno seen; checked before each request */
+
+#ifdef _OPENMP
+#pragma omp parallel num_threads(n_threads) shared(failed)
+#endif
+    {
+        double *block = malloc(nbytes);
+        if (block == NULL) {
+#ifdef _OPENMP
+#pragma omp atomic write
+#endif
+            failed = ENOMEM;
+        }
+
+        /* Same one-writer-per-cell argument as the scatter above. */
+#ifdef _OPENMP
+#pragma omp for schedule(static)
+#endif
+        for (int64_t p = 0; p < dim; p++) {
+            int stop;
+#ifdef _OPENMP
+#pragma omp atomic read
+#endif
+            stop = failed;
+            if (stop) {
+                continue;
+            }
+            const int64_t q_lo = (p ^ x_lo) & ~(height - 1);
+            const off_t off = (off_t)(data_offset + (p * dim + q_lo) * 16);
+            const int err = pread_full(fd, (char *)block, nbytes, off);
+            if (err) {
+#ifdef _OPENMP
+#pragma omp atomic write
+#endif
+                failed = err;
+                continue;
+            }
+            const int64_t p_low = p & (height - 1);
+            for (int64_t j = 0; j < height; j++) {
+                const int64_t r = j ^ p_low;
+                double *dst = bucket_data + (r * dim + q_lo + j) * 2;
+                dst[0] = block[2 * j];
+                dst[1] = block[2 * j + 1];
+            }
+        }
+        free(block);
+    }
+
+    if (failed) {
+        errno = failed;
+        return -1;
+    }
+    return 0;
 }
 
 int paulikit_spill_write_c128(

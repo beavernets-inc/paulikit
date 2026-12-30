@@ -17,6 +17,7 @@ File-backed construction memmaps ``H`` so each cell is read once;
 
 from __future__ import annotations
 
+import os
 import threading
 from collections import OrderedDict
 from pathlib import Path
@@ -25,6 +26,74 @@ import numpy as np
 
 
 _pass1_native_mod = False  # False = unset; then module or None
+
+# Block reads in flight while filling a spill tile. An I/O depth, not a
+# compute thread count: the threads mostly wait on the disk.
+_PASS1_READS_IN_FLIGHT = 32
+
+# Smallest block (spill_bucket_rows * 16 bytes) worth its own request;
+# below one page the memmap route is used.
+_PASS1_MIN_BLOCK_BYTES = 4096
+
+
+def _cgroup_memory_limit(
+    membership="/proc/self/cgroup", root="/sys/fs/cgroup"
+):
+    """Smallest cgroup v2 ``memory.max`` from this process up to the
+    root, or ``None`` without one. Batch systems and containers set it;
+    ``MemAvailable`` does not reflect it."""
+    try:
+        with open(membership) as fh:
+            rel = next(ln[3:].strip() for ln in fh if ln.startswith("0::"))
+    except (OSError, StopIteration):
+        return None
+    root = Path(root)
+    node = root / rel.lstrip("/")
+    limits = []
+    for directory in (node, *node.parents):
+        try:
+            limits.append(int((directory / "memory.max").read_text()))
+        except (OSError, ValueError):  # no such file, or "max"
+            pass
+        if directory == root:
+            break
+    return min(limits, default=None)
+
+
+def _available_memory_bytes():
+    """Memory this process can still use, or ``None`` if unknown.
+
+    On Linux, the smaller of ``MemAvailable`` and the cgroup limit.
+    Elsewhere, the installed memory.
+    """
+    try:
+        with open("/proc/meminfo") as fh:
+            fields = dict(line.split(":", 1) for line in fh)
+        available = int(fields["MemAvailable"].split()[0]) * 1024
+    except (OSError, KeyError, ValueError, IndexError):
+        try:
+            return os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
+        except (AttributeError, OSError, ValueError):
+            return None
+    limit = _cgroup_memory_limit()
+    return available if limit is None else min(available, limit)
+
+
+def _fits_in_page_cache(file_bytes: int, tile_bytes: int) -> bool:
+    """Whether the operator file can stay cached between spill tiles.
+
+    If it can, the memmap route reads it once, in order, and serves the
+    remaining tiles from memory. If not, that route reads it again for
+    every tile, and block reads are the better choice. Unknown memory
+    counts as enough, which keeps the memmap route.
+
+    The tile is resident next to the cached file. The extra half of the
+    file size is a margin, not a measured value: the page cache also
+    holds the spill file being written.
+    """
+    available = _available_memory_bytes()
+    needed = file_bytes + file_bytes // 2 + tile_bytes
+    return available is None or needed <= available
 
 
 def _pass1_native():
@@ -316,6 +385,8 @@ class DenseBucketedSource:
                     max_resident_buckets=max_resident_buckets,
                     dense_operator=dense,
                     spill_bucket_rows=spill_rows,
+                    operator_path=path,
+                    operator_offset=int(data_offset),
                 )
             finally:
                 mmap = getattr(dense, "_mmap", None)
@@ -436,6 +507,8 @@ class DenseBucketedSource:
         row_reader=None,
         dense_operator=None,
         spill_bucket_rows: int | None = None,
+        operator_path=None,
+        operator_offset: int = 0,
     ):
         if row_reader is None and dense_operator is None:
             raise ValueError(
@@ -459,12 +532,36 @@ class DenseBucketedSource:
             if not isinstance(op, np.memmap):
                 op = np.ascontiguousarray(op, dtype=np.complex128)
 
+        block_reads = (
+            operator_path is not None
+            and native is not None
+            and native.concurrent_reads()
+            and spill_rows <= dim
+            and spill_rows * 16 >= _PASS1_MIN_BLOCK_BYTES
+            and not _fits_in_page_cache(
+                dim * dim * 16, spill_rows * dim * 16
+            )
+        )
+
         for b in range(n_buckets):
             height = _bucket_height(dim, spill_rows, b)
             x_lo = b * spill_rows
             tile = np.zeros((height, dim), dtype=np.complex128)
 
-            if op is not None and native is not None:
+            if block_reads:
+                with open(operator_path, "rb", buffering=0) as fh:
+                    if hasattr(os, "posix_fadvise"):
+                        os.posix_fadvise(
+                            fh.fileno(), 0, 0, os.POSIX_FADV_RANDOM
+                        )
+                    native.fill_bucket_from_fd(
+                        fh.fileno(),
+                        data_offset=operator_offset,
+                        x_lo=x_lo,
+                        n_threads=_PASS1_READS_IN_FLIGHT,
+                        bucket=tile,
+                    )
+            elif op is not None and native is not None:
                 native.fill_bucket_from_operator(op, x_lo=x_lo, bucket=tile)
             elif op is not None:
                 for p in range(dim):

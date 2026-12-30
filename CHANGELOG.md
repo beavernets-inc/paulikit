@@ -9,6 +9,14 @@ versions; see the README's Status section.
 
 ## [Unreleased]
 
+### Changed
+
+- **Out-of-core dense input: files larger than memory.** Pass‑1 reads
+  one block per matrix row with `pread`, 32 at a time, when the file
+  does not fit in the available memory. Before, page-fault read-ahead
+  read most of the file again for every spill tile. Files that fit are
+  read as before.
+
 ### Fixed
 
 - **Threaded drain: errors and early stop.** An exception in a worker

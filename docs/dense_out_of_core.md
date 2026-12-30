@@ -165,6 +165,18 @@ Requirements and behaviour:
 - Default spill directory if omitted: `PATH.buckets` beside the
   operator file.
 
+## Reading a file larger than memory
+
+If $H$ fits in the memory available to the process, Pass‑1 memmaps it
+and the page cache serves every tile after the first. If it does not
+fit, each tile instead reads one block of $16R$ bytes per row of $H$,
+32 at a time. Every element is requested once; blocks that do not start
+on a page boundary (as in most `.npy` files) also fetch the rest of
+their first and last page, which matters for small $R$. The choice is
+automatic and respects a cgroup v2 memory limit. Block reads need the
+native extension built with OpenMP and $R \ge 256$; a larger $R$ (4096,
+if memory allows) makes the blocks larger and the reads cheaper.
+
 ## Pipeline
 
 ```text
