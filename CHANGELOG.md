@@ -9,6 +9,11 @@ versions; see the README's Status section.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Package metadata:** the name of Soroosh Nasoori was misspelled in the
+  author lists.
+
 ## [0.3.0] - 2026-12-30
 
 All users should update. Every earlier version can give wrong terms,

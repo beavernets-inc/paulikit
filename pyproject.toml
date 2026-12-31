@@ -23,7 +23,7 @@ authors = [
     { name = "Mohammadreza Khellat" },
     { name = "Mohammad Masoumi" },
     { name = "Saman Nasoori" },
-    { name = "Soroush Nasoori" },
+    { name = "Soroosh Nasoori" },
 ]
 maintainers = [
     { name = "paulikit developers", email = "dev@beavernets.com" },
